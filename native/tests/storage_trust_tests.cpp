@@ -151,6 +151,22 @@ int main() {
   assert(RowCount(databasePath, "clipboard_history") == 1);
 
   storage.Close();
+
+  // Fast session reopen (skipIntegrityCheck=true) preserves full readability,
+  // and DeriveClipboardPreview never splits a UTF-16 surrogate pair.
+  assert(storage.Open(databasePath, true));
+  assert(storage.LoadClipboardHistory().size() == 1);
+  storage.Close();
+  std::wstring surrogatePrefix(92, L'a');
+  surrogatePrefix.push_back(static_cast<wchar_t>(0xD83D));
+  surrogatePrefix.push_back(static_cast<wchar_t>(0xDE00));
+  surrogatePrefix.append(L"tail-beyond-96-chars");
+  const auto preview =
+      feathercast::storage::Storage::DeriveClipboardPreview(surrogatePrefix, 96);
+  assert(preview.size() <= 96);
+  assert(preview.ends_with(L"..."));
+  assert(!IS_HIGH_SURROGATE(preview[preview.size() - 4]));
+
   std::filesystem::remove_all(tempRoot, ec);
   assert(!ec);
   return 0;

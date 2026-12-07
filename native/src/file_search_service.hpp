@@ -5,6 +5,7 @@
 #include "storage.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <filesystem>
 #include <functional>
@@ -47,7 +48,8 @@ class FileSearchService {
   FileSearchService(const FileSearchService&) = delete;
   FileSearchService& operator=(const FileSearchService&) = delete;
 
-  void Start();
+  void Start(
+      std::chrono::milliseconds idleTimeout = std::chrono::seconds(30));
   void Stop();
   void UpdateFiles(std::vector<app::AppEntry> files);
   // Publishes an immutable corpus from the service worker. The UI only
@@ -63,9 +65,15 @@ class FileSearchService {
 
  private:
   struct Corpus;
+  struct ExitGate {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::size_t active = 0;
+  };
   static std::shared_ptr<Corpus> BuildCorpus(std::vector<app::AppEntry> files,
                                              std::uint64_t generation);
-  void WorkerLoop(std::stop_token token);
+  void WorkerLoop(std::stop_token token, std::shared_ptr<ExitGate> gate);
+  void SpawnWorkerLocked(std::jthread& retired);
   app::ResultsCollection Compute(const FileQuery& query, std::stop_token token);
   bool EnsureDatabase();
   void CloseDatabase();
@@ -80,6 +88,8 @@ class FileSearchService {
   sqlite3* database_ = nullptr;
   sqlite3_stmt* contentStatement_ = nullptr;
   std::jthread worker_;
+  std::shared_ptr<ExitGate> exitGate_ = std::make_shared<ExitGate>();
+  std::chrono::milliseconds idleTimeout_{std::chrono::seconds(30)};
   std::mutex mutex_;
   std::condition_variable cv_;
   std::optional<FileQuery> pending_;
@@ -87,6 +97,7 @@ class FileSearchService {
   std::uint64_t pendingFilesGeneration_ = 0;
   std::optional<std::vector<storage::FileIndexEntry>> pendingStorageFiles_;
   std::uint64_t pendingStorageFilesGeneration_ = 0;
+  std::uint64_t corpusVersion_ = 0;
   std::shared_ptr<const Corpus> corpus_;
   std::atomic<unsigned long long> generation_ = 0;
   bool started_ = false;

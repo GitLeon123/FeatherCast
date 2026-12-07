@@ -27,7 +27,9 @@ class PhoneApp : Application() {
         IncomingFiles.createChannel(this)
         Ringer.createChannel(this)
         CallWatcher.restoreAfterRestart(this)
-        if (store.load() != null) LinkService.start(this)
+        // LinkService is started by MainActivity, BootReceiver, ShareActivity, and
+        // SendClipboardActivity; starting a foreground service here fails on Android 12+
+        // when the process wakes in the background for a broadcast or listener.
     }
 
     companion object {

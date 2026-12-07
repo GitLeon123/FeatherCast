@@ -928,6 +928,7 @@ private fun ScreenRequestCard(screen: ScreenUiState, pcName: String, actions: Ho
         if (screen.expiresAt <= 0) return@LaunchedEffect
         while (true) {
             secondsLeft = ((screen.expiresAt - SystemClock.elapsedRealtime() + 999) / 1000).coerceAtLeast(0)
+            if (secondsLeft <= 0L) break
             delay(1000)
         }
     }

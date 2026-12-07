@@ -5,10 +5,11 @@ namespace feathercast::timers {
 
 inline app::DisplayItem Item(Request request, std::wstring title, std::wstring detail) {
   app::DisplayItem item;
-  item.timerRequest = std::move(request);
-  item.commandName = std::move(title);
+  auto& timer = item.MutableTimer();
+  timer.request = std::move(request);
+  timer.name = std::move(title);
   item.commandDetail = std::move(detail);
-  item.commandKeywords = {item.commandName, item.commandDetail};
+  timer.keywords = {timer.name, item.commandDetail};
   return item;
 }
 
@@ -21,14 +22,14 @@ inline std::vector<app::DisplayItem> Items(const State& state, long long now, un
     const std::wstring status = timer.phase == Phase::Finished ? L"Finished" :
         timer.phase == Phase::Paused ? L"Paused" : L"Running";
     items.push_back(Item({Action::Open, timer.id}, timer.name + L"  " + Format(Remaining(timer, now)), status + L" - Enter for controls"));
-    items.back().commandKeywords = {timer.name, status, L"timer"};
+    items.back().MutableTimer().keywords = {timer.name, status, L"timer"};
   }
   const std::wstring stopwatchStatus = state.stopwatch.running ? L"Running" : L"Paused";
   items.push_back(Item({Action::Open, 0}, L"Stopwatch  " + Format(state.stopwatch.Elapsed(ticks)),
                        stopwatchStatus + L" - Enter for controls"));
-  items.back().commandKeywords = {L"Stopwatch", stopwatchStatus};
+  items.back().MutableTimer().keywords = {L"Stopwatch", stopwatchStatus};
   items.push_back(Item({Action::Open, -1}, L"New Timer", L"Try: timer 10m Tea"));
-  items.back().commandKeywords = {L"New Timer", L"create", L"add"};
+  items.back().MutableTimer().keywords = {L"New Timer", L"create", L"add"};
   return items;
 }
 
@@ -41,7 +42,8 @@ inline std::vector<app::DisplayItem> Actions(const State& state, long long id) {
   const auto found = std::find_if(state.timers.begin(), state.timers.end(), [&](const auto& timer) { return timer.id == id; });
   if (found == state.timers.end()) return {};
   std::vector<app::DisplayItem> items;
-  if (found->phase != Phase::Finished) {
+  if (found->phase == Phase::Running ||
+      (found->phase == Phase::Paused && found->remaining > 0)) {
     items.push_back(Item({found->phase == Phase::Running ? Action::Pause : Action::Resume, id},
                          found->phase == Phase::Running ? L"Pause Timer" : L"Resume Timer", found->name));
   }

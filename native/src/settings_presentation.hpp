@@ -110,10 +110,11 @@ inline std::optional<std::wstring> ShortcutConflictOwner(
     const std::vector<ShortcutAssignment>& assignments) {
   candidate = detail::TrimView(candidate);
   if (!ShortcutAssigned(candidate)) return std::nullopt;
+  const std::wstring normalizedCandidate = ShortcutDisplayLabel(candidate);
   for (const auto& assignment : assignments) {
     if (!ShortcutAssigned(assignment.shortcut)) continue;
-    if (detail::EqualsIgnoreCase(detail::TrimView(assignment.shortcut),
-                                 candidate)) {
+    if (detail::EqualsIgnoreCase(ShortcutDisplayLabel(assignment.shortcut),
+                                 normalizedCandidate)) {
       return assignment.owner;
     }
   }

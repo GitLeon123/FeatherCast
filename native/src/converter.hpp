@@ -10,11 +10,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cwctype>
-#include <iomanip>
 #include <iterator>
 #include <map>
 #include <optional>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -332,7 +330,7 @@ inline std::vector<std::wstring> SplitTokens(const std::wstring& text) {
   return tokens;
 }
 
-inline bool IsConnector(const std::wstring& token) {
+inline bool IsConnector(std::wstring_view token) {
   return token == L"to" || token == L"in" || token == L"into" || token == L"as";
 }
 
@@ -345,23 +343,15 @@ inline bool IsConnector(const std::wstring& token) {
 // ("1.000,5" with '.' as the decimal) are rejected rather than guessed.
 // Unlike wcstod this never reads hex ("0x"), "inf" or "nan". An exponent needs
 // digits, so "5eur" stays 5 followed by "eur".
-inline size_t ParseAmount(const std::wstring& text, double& value,
+inline size_t ParseAmount(std::wstring_view text, double& value,
                           wchar_t decimal = calculator::UserDecimalSeparator()) {
   size_t pos = 0;
-  const bool hasSign = pos < text.size() && (text[pos] == L'+' || text[pos] == L'-');
-  if (hasSign) ++pos;
-  std::wstring number;
-  if (!calculator::ReadDecimal(text, pos, decimal, number)) return 0;
-  calculator::ReadExponent(text, pos, number);
-  if (hasSign) number.insert(number.begin(), text.front());
-  wchar_t* end = nullptr;
-  value = std::wcstod(number.c_str(), &end);
-  if (end != number.c_str() + number.size() || !std::isfinite(value)) return 0;
+  if (!calculator::ParseDecimalDouble(text, pos, decimal, true, value)) return 0;
   return pos;
 }
 
 // True when the token begins with a parseable number (e.g. "5", "-3.2", "10km").
-inline bool LeadingNumber(const std::wstring& token,
+inline bool LeadingNumber(std::wstring_view token,
                           wchar_t decimal = calculator::UserDecimalSeparator()) {
   double ignored = 0.0;
   return ParseAmount(token, ignored, decimal) > 0;
@@ -371,13 +361,13 @@ inline bool LeadingNumber(const std::wstring& token,
 // must not turn "top 10" into a currency conversion. Without an explicit
 // connector a lowercase code only counts when it is one of these common ones;
 // capitals and currency symbols always count.
-inline bool IsCommonCurrencyCode(const std::wstring& lower) {
-  static constexpr const wchar_t* kCodes[] = {
+inline bool IsCommonCurrencyCode(std::wstring_view lower) {
+  static constexpr std::wstring_view kCodes[] = {
       L"usd", L"eur", L"gbp", L"jpy", L"chf", L"cad", L"aud", L"cny",
       L"inr", L"sek", L"nok", L"dkk", L"pln", L"czk", L"huf", L"brl",
       L"mxn", L"krw", L"rub", L"zar", L"nzd", L"sgd", L"hkd"};
   return std::any_of(std::begin(kCodes), std::end(kCodes),
-                     [&](const wchar_t* code) { return lower == code; });
+                     [&](std::wstring_view code) { return lower == code; });
 }
 
 // Replaces currency symbols with their spaced ISO code so "$5" becomes " USD 5",
@@ -406,17 +396,59 @@ inline std::wstring ExpandCurrencySymbols(const std::wstring& text) {
   return out;
 }
 
+namespace detail {
+
+struct TokenView {
+  std::wstring_view text;
+  bool syntheticConnector = false;
+};
+
+inline bool LowerToBuffer(std::wstring_view src, wchar_t* dst, std::size_t capacity,
+                          std::wstring_view& out) {
+  if (src.size() > capacity) return false;
+  for (std::size_t i = 0; i < src.size(); ++i) {
+    dst[i] = static_cast<wchar_t>(std::towlower(src[i]));
+  }
+  out = std::wstring_view(dst, src.size());
+  return true;
+}
+
+inline bool EqualsIgnoreCase(std::wstring_view left, std::wstring_view right) {
+  if (left.size() != right.size()) return false;
+  for (std::size_t i = 0; i < left.size(); ++i) {
+    if (static_cast<wchar_t>(std::towupper(left[i])) !=
+        static_cast<wchar_t>(std::towupper(right[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+inline bool IsAllUpper(std::wstring_view value) {
+  for (const wchar_t ch : value) {
+    if (static_cast<wchar_t>(std::towupper(ch)) != ch) return false;
+  }
+  return true;
+}
+
+}  // namespace detail
+
 // Parses "<number> <fromUnit> [to|in|into|as] <toUnit>" and converts. Also
-// accepts a currency-first amount ("USD 5"), "=" as a connector ("USD 5 = GBP"),
-// and a lone currency ("USD 5") which converts to defaultCurrency when supplied.
-// Returns nullopt for anything that is not a recognized cross-unit/currency
-// conversion, leaving plain arithmetic to the calculator. `decimalSeparator`
-// is the locale's decimal point ('.' or ','); tests pass it explicitly.
-inline std::optional<Result> TryConvert(std::wstring input, const std::map<std::wstring, double>& rates = {},
-                                        const std::wstring& defaultCurrency = L"",
-                                        wchar_t decimalSeparator = calculator::UserDecimalSeparator()) {
+// accepts a currency-first amount ("USD 5"), "=", "->", and ">" as connectors
+// ("USD 5 = GBP", "$5->€", "USD 5->EUR"), and a lone currency ("USD 5") which
+// converts to defaultCurrency when supplied. Returns nullopt for anything that
+// is not a recognized cross-unit/currency conversion, leaving plain arithmetic
+// to the calculator. `decimalSeparator` is the locale's decimal point ('.' or
+// ','); tests pass it explicitly.
+inline std::optional<Result> TryConvert(
+    std::wstring_view input, const std::map<std::wstring, double>& rates = {},
+    std::wstring_view defaultCurrency = L"",
+    wchar_t decimalSeparator = calculator::UserDecimalSeparator()) {
+  const std::wstring_view trimmed = calculator::TrimView(input);
+  if (trimmed.empty()) return std::nullopt;
+
   bool hasDigit = false;
-  for (const wchar_t ch : input) {
+  for (const wchar_t ch : trimmed) {
     if (ch >= L'0' && ch <= L'9') {
       hasDigit = true;
       break;
@@ -424,71 +456,119 @@ inline std::optional<Result> TryConvert(std::wstring input, const std::map<std::
   }
   if (!hasDigit) return std::nullopt;
 
-  const std::wstring original = Trim(std::move(input));
-  if (original.empty()) return std::nullopt;
+  // Tokenize in-place with zero heap allocations, expanding currency symbols
+  // and "=", "->", ">" connectors BEFORE the currency-first swap so "$5->€"
+  // and "USD 5->EUR" work just like "USD 5 = EUR". Any valid query has at most
+  // 4 tokens (<amount> <from> <connector> <to>).
+  detail::TokenView rawTokens[4];
+  std::size_t rawCount = 0;
+  auto pushRaw = [&](std::wstring_view text, bool synthetic = false) -> bool {
+    if (text.empty()) return true;
+    if (rawCount >= 4) return false;
+    rawTokens[rawCount++] = {text, synthetic};
+    return true;
+  };
 
-  // Normalize the query so the existing number-first parser can handle it, while
-  // keeping `original` intact for display. Expand currency symbols ("$" -> "USD"),
-  // treat "=" as a connector, then swap a leading "<currency> <number>" into
-  // "<number> <currency>".
-  std::wstring normalized = ExpandCurrencySymbols(original);
-  for (size_t pos; (pos = normalized.find(L'=')) != std::wstring::npos;) {
-    normalized.replace(pos, 1, L" to ");
-  }
-  {
-    std::vector<std::wstring> head = SplitTokens(normalized);
-    if (head.size() >= 2 && !LeadingNumber(head[0], decimalSeparator) &&
-        LeadingNumber(head[1], decimalSeparator)) {
-      std::swap(head[0], head[1]);
-      normalized.clear();
-      for (size_t i = 0; i < head.size(); ++i) {
-        if (i) normalized.push_back(L' ');
-        normalized += head[i];
-      }
+  for (std::size_t i = 0; i < trimmed.size();) {
+    if (std::iswspace(trimmed[i]) != 0) {
+      ++i;
+      continue;
     }
-  }
-
-  // Parse the leading numeric amount.
-  normalized = Trim(std::move(normalized));
-  double amount = 0.0;
-  const size_t numberLength = ParseAmount(normalized, amount, decimalSeparator);
-  if (numberLength == 0) return std::nullopt;
-
-  std::wstring remainder = Trim(normalized.substr(numberLength));
-  if (remainder.empty()) return std::nullopt;
-
-  // Normalize arrow connectors into a spaced word so tokenizing is uniform.
-  for (const auto* arrow : {L"->", L">"}) {
-    size_t pos;
-    while ((pos = remainder.find(arrow)) != std::wstring::npos) {
-      remainder.replace(pos, std::wcslen(arrow), L" to ");
+    if (const auto code = detail::CurrencySymbolCode(trimmed[i]); !code.empty()) {
+      if (!pushRaw(code)) return std::nullopt;
+      ++i;
+      continue;
     }
-  }
-
-  const std::vector<std::wstring> tokens = SplitTokens(remainder);
-  std::wstring fromToken;
-  std::wstring toToken;
-  bool explicitConnector = false;
-  if (tokens.size() == 1) {
-    // A lone currency ("5 USD") converts to the caller's locale currency, unless
-    // they are the same (which would be a pointless "5 EUR = 5 EUR").
-    if (!defaultCurrency.empty() && Upper(tokens[0]) != Upper(defaultCurrency)) {
-      fromToken = tokens[0];
-      toToken = defaultCurrency;
+    if (trimmed[i] == L'=') {
+      if (!pushRaw(L"to", true)) return std::nullopt;
+      ++i;
+      continue;
     }
-  } else if (tokens.size() == 2) {
-    fromToken = tokens[0];
-    toToken = tokens[1];
-  } else if (tokens.size() >= 3) {
-    // Find a connector that is not the first or last token.
-    for (size_t i = 1; i + 1 < tokens.size(); ++i) {
-      if (IsConnector(Lower(tokens[i]))) {
-        fromToken = tokens[i - 1];
-        toToken = tokens[i + 1];
-        explicitConnector = true;
+    if (trimmed[i] == L'-' && i + 1 < trimmed.size() && trimmed[i + 1] == L'>') {
+      if (!pushRaw(L"to", true)) return std::nullopt;
+      i += 2;
+      continue;
+    }
+    if (trimmed[i] == L'>') {
+      if (!pushRaw(L"to", true)) return std::nullopt;
+      ++i;
+      continue;
+    }
+    const std::size_t start = i;
+    while (i < trimmed.size()) {
+      const wchar_t ch = trimmed[i];
+      if (std::iswspace(ch) != 0 || ch == L'=' || ch == L'>' ||
+          (ch == L'-' && i + 1 < trimmed.size() && trimmed[i + 1] == L'>') ||
+          !detail::CurrencySymbolCode(ch).empty()) {
         break;
       }
+      ++i;
     }
+    if (!pushRaw(trimmed.substr(start, i - start))) return std::nullopt;
+  }
+  if (rawCount == 0) return std::nullopt;
+
+  // Swap a leading "<currency> <number>" into "<number> <currency>".
+  if (rawCount >= 2 && !rawTokens[0].syntheticConnector &&
+      !rawTokens[1].syntheticConnector &&
+      !LeadingNumber(rawTokens[0].text, decimalSeparator) &&
+      LeadingNumber(rawTokens[1].text, decimalSeparator)) {
+    std::swap(rawTokens[0], rawTokens[1]);
+  }
+
+  // Parse the leading numeric amount from rawTokens[0].
+  if (rawTokens[0].syntheticConnector) return std::nullopt;
+  double amount = 0.0;
+  const std::size_t numberLength =
+      ParseAmount(rawTokens[0].text, amount, decimalSeparator);
+  if (numberLength == 0) return std::nullopt;
+
+  detail::TokenView tokens[4];
+  std::size_t tokenCount = 0;
+  if (numberLength < rawTokens[0].text.size()) {
+    tokens[tokenCount++] = {rawTokens[0].text.substr(numberLength), false};
+  }
+  for (std::size_t i = 1; i < rawCount; ++i) {
+    if (tokenCount >= 4) return std::nullopt;
+    tokens[tokenCount++] = rawTokens[i];
+  }
+  if (tokenCount == 0 || tokenCount > 3) return std::nullopt;
+
+  std::wstring_view fromToken;
+  std::wstring_view toToken;
+  bool explicitConnector = false;
+  if (tokenCount == 1) {
+    if (tokens[0].syntheticConnector) return std::nullopt;
+    // A lone currency ("5 USD") converts to the caller's locale currency, unless
+    // they are the same (which would be a pointless "5 EUR = 5 EUR").
+    if (!defaultCurrency.empty() &&
+        !detail::EqualsIgnoreCase(tokens[0].text, defaultCurrency)) {
+      fromToken = tokens[0].text;
+      toToken = defaultCurrency;
+    }
+  } else if (tokenCount == 2) {
+    if (tokens[0].syntheticConnector || tokens[1].syntheticConnector) {
+      return std::nullopt;
+    }
+    fromToken = tokens[0].text;
+    toToken = tokens[1].text;
+  } else {
+    // Exactly 3 tokens: <from> <connector> <to>. Extra leading/trailing tokens
+    // were rejected above.
+    if (tokens[0].syntheticConnector || tokens[2].syntheticConnector) {
+      return std::nullopt;
+    }
+    wchar_t connBuf[8];
+    std::wstring_view connLower;
+    if (!tokens[1].syntheticConnector &&
+        (!detail::LowerToBuffer(tokens[1].text, connBuf, std::size(connBuf),
+                                connLower) ||
+         !IsConnector(connLower))) {
+      return std::nullopt;
+    }
+    fromToken = tokens[0].text;
+    toToken = tokens[2].text;
+    explicitConnector = true;
   }
   if (fromToken.empty() || toToken.empty()) return std::nullopt;
 
@@ -497,32 +577,46 @@ inline std::optional<Result> TryConvert(std::wstring input, const std::map<std::
     // A code that is also spelled like a unit ("cup" vs. the Cuban peso CUP)
     // means the unit unless it is written in capitals. Without a connector
     // ("top 10", "10 try"), a lowercase code must be a common one.
-    auto currencyRate = [&](const std::wstring& token) {
-      const std::wstring code = Upper(token);
-      if (token != code) {
-        const std::wstring lower = Lower(token);
-        if (detail::FindUnit(lower) != nullptr ||
-            (!explicitConnector && !IsCommonCurrencyCode(lower))) {
+    auto currencyRate = [&](std::wstring_view token) {
+      if (!detail::IsAllUpper(token)) {
+        wchar_t lowerBuf[32];
+        std::wstring_view lower;
+        if (detail::LowerToBuffer(token, lowerBuf, std::size(lowerBuf), lower)) {
+          if (detail::FindUnit(lower) != nullptr ||
+              (!explicitConnector && !IsCommonCurrencyCode(lower))) {
+            return rates.end();
+          }
+        } else if (!explicitConnector) {
           return rates.end();
         }
       }
+      std::wstring code(token);
+      for (auto& ch : code) ch = static_cast<wchar_t>(std::towupper(ch));
       return rates.find(code);
     };
     const auto fromRate = currencyRate(fromToken);
     const auto toRate = currencyRate(toToken);
-    if (fromRate != rates.end() && toRate != rates.end() && fromRate->second > 0.0) {
+    if (fromRate != rates.end() && toRate != rates.end()) {
+      if (!(fromRate->second > 0.0 && toRate->second > 0.0)) return std::nullopt;
       const double usd = amount / fromRate->second;
       const double converted = usd * toRate->second;
+      if (!std::isfinite(converted)) return std::nullopt;
       const std::wstring display = FormatNumber(converted) + L" " + toRate->first;
-      return Result{original, display, converted};
+      return Result{std::wstring(trimmed), display, converted};
     }
     // If exactly one side is a currency code, it is an unresolved currency
     // query (e.g. unknown code) rather than a unit conversion.
     if ((fromRate != rates.end()) != (toRate != rates.end())) return std::nullopt;
   }
 
-  const std::wstring fromLower = Lower(fromToken);
-  const std::wstring toLower = Lower(toToken);
+  wchar_t fromLowerBuf[32];
+  wchar_t toLowerBuf[32];
+  std::wstring_view fromLower;
+  std::wstring_view toLower;
+  if (!detail::LowerToBuffer(fromToken, fromLowerBuf, std::size(fromLowerBuf), fromLower) ||
+      !detail::LowerToBuffer(toToken, toLowerBuf, std::size(toLowerBuf), toLower)) {
+    return std::nullopt;
+  }
   const Unit* fromUnit = detail::FindUnit(fromLower);
   const Unit* toUnit = detail::FindUnit(toLower);
   if (!fromUnit || !toUnit) return std::nullopt;
@@ -540,9 +634,9 @@ inline std::optional<Result> TryConvert(std::wstring input, const std::map<std::
   if (!std::isfinite(converted)) return std::nullopt;
   const std::wstring unitName = fromUnit->category == L"temp"
                                     ? TemperatureSymbol(toUnit->tempCode)
-                                    : toLower;
+                                    : std::wstring(toLower);
   const std::wstring display = FormatNumber(converted) + L" " + unitName;
-  return Result{original, display, converted};
+  return Result{std::wstring(trimmed), display, converted};
 }
 
 }  // namespace feathercast::converter

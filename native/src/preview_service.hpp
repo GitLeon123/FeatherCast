@@ -1,11 +1,13 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -47,19 +49,29 @@ class PreviewService {
   PreviewService(const PreviewService&) = delete;
   PreviewService& operator=(const PreviewService&) = delete;
 
-  void Start();
+  void Start(
+      std::chrono::milliseconds idleTimeout = std::chrono::seconds(30));
   void Stop();
   bool Load(Request request);
   void Invalidate(std::uint64_t generation);
 
  private:
-  void WorkerLoop(std::stop_token token);
+  struct ExitGate {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::size_t active = 0;
+  };
+
+  void WorkerLoop(std::stop_token token, std::shared_ptr<ExitGate> gate);
   Result Build(const Request& request, std::stop_token token,
+               bool& comInitialized,
                ::IWICImagingFactory** cachedFactory) const;
 
   ResultSink sink_;
   ErrorSink errors_;
   std::jthread worker_;
+  std::shared_ptr<ExitGate> exitGate_ = std::make_shared<ExitGate>();
+  std::chrono::milliseconds idleTimeout_{std::chrono::seconds(30)};
   std::mutex mutex_;
   std::condition_variable cv_;
   std::optional<Request> pending_;

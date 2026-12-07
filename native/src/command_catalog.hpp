@@ -32,6 +32,7 @@ struct ActionDescriptor {
 };
 
 const std::vector<CommandDescriptor>& Catalog();
+void FreeCommandCatalogMemory();
 const CommandDescriptor* Find(app::CommandKind kind);
 const CommandDescriptor* Find(std::wstring_view stableId);
 std::vector<app::DisplayItem> BuildCommandItems();

@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <stop_token>
@@ -38,20 +39,29 @@ class DiscoveryService {
   DiscoveryService(const DiscoveryService&) = delete;
   DiscoveryService& operator=(const DiscoveryService&) = delete;
 
-  void Start(Worker worker);
+  void Start(Worker worker,
+             std::chrono::milliseconds idleTimeout = std::chrono::seconds(20));
   void Stop();
   bool Refresh(app::DiscoveryRequest request);
   std::uint64_t Cancel();
   bool IsCurrent(std::uint64_t generation) const;
 
  private:
-  void WorkerLoop(std::stop_token stopToken);
+  struct ExitGate {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::size_t active = 0;
+  };
+
+  void WorkerLoop(std::stop_token stopToken, std::shared_ptr<ExitGate> gate);
 
   ResultSink resultSink_;
   ErrorSink errorSink_;
   RetryPolicy retry_;
   Worker workerFunction_;
   std::jthread worker_;
+  std::shared_ptr<ExitGate> exitGate_ = std::make_shared<ExitGate>();
+  std::chrono::milliseconds idleTimeout_{std::chrono::seconds(20)};
   std::mutex mutex_;
   std::condition_variable cv_;
   std::optional<app::DiscoveryRequest> pending_;

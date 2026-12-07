@@ -9,8 +9,14 @@ import android.media.AudioManager
 import android.os.Build
 import android.telecom.TelecomManager
 import android.telephony.TelephonyManager
+import android.util.Log
 import app.feathercast.protocol.CallState
 import app.feathercast.protocol.PhoneMessages
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 /** Tells the PC about incoming calls; the PC can reject or silence them. */
 object CallWatcher {
@@ -26,8 +32,13 @@ object CallWatcher {
         if (Build.VERSION.SDK_INT >= 28) add(Manifest.permission.ANSWER_PHONE_CALLS)
     }.toTypedArray()
 
+    private val worker = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO.limitedParallelism(1) +
+            CoroutineExceptionHandler { _, error -> Log.w("FeatherCast", "Call worker failed", error) },
+    )
     private var state = CallState.Idle
     private var number = ""
+    private var dispatchSeq = 0L
 
     fun hasPermission(context: Context): Boolean =
         context.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
@@ -35,30 +46,46 @@ object CallWatcher {
     val active: Boolean
         get() = PhoneApp.instance.store.callAlerts && hasPermission(PhoneApp.instance)
 
-    @Synchronized
     fun onPhoneState(context: Context, extraState: String?, extraNumber: String?) {
-        val next = when (extraState) {
-            TelephonyManager.EXTRA_STATE_RINGING -> CallState.Ringing
-            TelephonyManager.EXTRA_STATE_OFFHOOK -> CallState.Active
-            else -> CallState.Idle
+        val dispatch = synchronized(this) {
+            val next = when (extraState) {
+                TelephonyManager.EXTRA_STATE_RINGING -> CallState.Ringing
+                TelephonyManager.EXTRA_STATE_OFFHOOK -> CallState.Active
+                else -> CallState.Idle
+            }
+            // Android sends the broadcast twice when the app may read the number.
+            val nextNumber = extraNumber?.takeIf { it.isNotEmpty() } ?: if (next == state) number else ""
+            if (next == state && nextNumber == number) return
+            state = next
+            number = nextNumber
+            val seq = ++dispatchSeq
+            if (next != CallState.Ringing) restoreRinger(context)
+            if (!active) return
+            Triple(next, nextNumber, seq)
         }
-        // Android sends the broadcast twice when the app may read the number.
-        val nextNumber = extraNumber?.takeIf { it.isNotEmpty() } ?: if (next == state) number else ""
-        if (next == state && nextNumber == number) return
-        state = next
-        number = nextNumber
-        if (next != CallState.Ringing) restoreRinger(context)
-        if (!active) return
-        val name = SmsBridge.contactName(context, nextNumber)
-        LinkManager.instance.sendAsync(PhoneMessages.callState(next, nextNumber, name))
+        val app = context.applicationContext
+        worker.launch {
+            val name = SmsBridge.contactName(app, dispatch.second)
+            val current = synchronized(this@CallWatcher) { dispatch.third == dispatchSeq }
+            if (current) {
+                LinkManager.instance.send(PhoneMessages.callState(dispatch.first, dispatch.second, name))
+            }
+        }
     }
 
     /** Resends the current call, e.g. right after connecting. */
     fun sendSnapshot() {
-        if (!active || state == CallState.Idle) return
-        LinkManager.instance.sendAsync(
-            PhoneMessages.callState(state, number, SmsBridge.contactName(PhoneApp.instance, number)),
-        )
+        val dispatch = synchronized(this) {
+            if (!active || state == CallState.Idle) return
+            Triple(state, number, dispatchSeq)
+        }
+        worker.launch {
+            val name = SmsBridge.contactName(PhoneApp.instance, dispatch.second)
+            val current = synchronized(this@CallWatcher) { dispatch.third == dispatchSeq }
+            if (current) {
+                LinkManager.instance.send(PhoneMessages.callState(dispatch.first, dispatch.second, name))
+            }
+        }
     }
 
     /**

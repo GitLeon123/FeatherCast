@@ -51,37 +51,32 @@ class BrokerLog {
     stop_ = false;
   }
 
-  // Writes everything still queued, then ends the writer thread.
+  // Writes everything still queued, then waits for any writer thread to finish.
   void Stop() {
-    std::thread worker;
     {
       std::lock_guard lock(mutex_);
       stop_ = true;
-      worker = std::move(thread_);
-      workerActive_ = false;
     }
-    wake_.notify_one();
-    if (worker.joinable()) worker.join();
+    wake_.notify_all();
+    std::unique_lock lock(mutex_);
+    done_.wait(lock, [this] { return runningCount_ == 0; });
+    workerActive_ = false;
   }
 
   void Post(const wchar_t* text) {
-    if (!text || !text[0]) return;
-    std::thread finished;
+    if (!text || !text[0] || !VerboseBrokerLogging()) return;
     bool notify = false;
     {
       std::lock_guard lock(mutex_);
       if (stop_) return;
       Enqueue(text);
       if (!workerActive_) {
-        if (thread_.joinable()) finished = std::move(thread_);
-        workerActive_ = true;
-        thread_ = std::thread([this] { Run(); });
+        SpawnWorkerLocked();
       } else {
         notify = true;
       }
     }
     if (notify) wake_.notify_one();
-    if (finished.joinable()) finished.join();
   }
 
   // For the keyboard hook: never waits, drops the line if the queue is busy.
@@ -95,10 +90,9 @@ class BrokerLog {
         return;
       }
       Enqueue(text);
-      if (!workerActive_ && !thread_.joinable()) {
-        workerActive_ = true;
-        thread_ = std::thread([this] { Run(); });
-      } else if (workerActive_) {
+      if (!workerActive_) {
+        SpawnWorkerLocked();
+      } else {
         notify = true;
       }
     }
@@ -113,6 +107,19 @@ class BrokerLog {
   };
 
   // Caller holds mutex_.
+  void SpawnWorkerLocked() {
+    workerActive_ = true;
+    ++runningCount_;
+    try {
+      std::thread([this] { Run(); }).detach();
+    } catch (...) {
+      workerActive_ = false;
+      --runningCount_;
+      dropped_.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+
+  // Caller holds mutex_.
   void Enqueue(const wchar_t* text) {
     if (count_ == kCapacity) {
       dropped_.fetch_add(1, std::memory_order_relaxed);
@@ -124,6 +131,17 @@ class BrokerLog {
   }
 
   void Run() {
+    struct ExitGuard {
+      BrokerLog* self;
+      ~ExitGuard() {
+        std::lock_guard lock(self->mutex_);
+        --self->runningCount_;
+        if (self->runningCount_ == 0) {
+          self->done_.notify_all();
+        }
+      }
+    } guard{this};
+
     std::vector<Line> batch;
     batch.reserve(kCapacity);
     constexpr auto kIdleTimeout = std::chrono::seconds(5);
@@ -184,10 +202,11 @@ class BrokerLog {
 
   std::mutex mutex_;
   std::condition_variable wake_;
-  std::thread thread_;
+  std::condition_variable done_;
   std::array<Line, kCapacity> ring_{};
   std::size_t head_ = 0;
   std::size_t count_ = 0;
+  int runningCount_ = 0;
   bool workerActive_ = false;
   bool stop_ = false;
   std::atomic<unsigned> dropped_{0};
@@ -283,13 +302,13 @@ BrokerRegistration g_appReg{};
 std::atomic<bool> g_appConnected{false};
 std::atomic<bool> g_winShortcutEnabled{false};
 std::atomic<unsigned> g_shortcutGeneration{0};
-std::atomic<HANDLE> g_activePipe{INVALID_HANDLE_VALUE};
 
 WinState g_win;
 HHOOK g_hook = nullptr;
 DWORD g_mainThreadId = 0;
 HWND g_msgHwnd = nullptr;
 std::atomic<bool> g_stopPipeServer{false};
+HANDLE g_stopPipeEvent = nullptr;
 
 void TriggerAndActivateApp() {
   BrokerRegistration reg{};
@@ -398,9 +417,10 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
         AppendBrokerLogFromHook((vk == VK_RWIN) ? L"[Broker] RWIN UP COMBO\n" : L"[Broker] LWIN UP COMBO\n");
         return CallNextHookEx(nullptr, nCode, wParam, lParam);
       } else {
-        // Ignore a release whose press occurred while the shortcut was disabled.
-        if (!g_win.leftDown && !g_win.rightDown &&
-            !(vk == VK_LWIN ? wasLeftDown : wasRightDown)) {
+        // Ignore a release whose press occurred while the shortcut was disabled,
+        // or while the other Win key is still held down.
+        const bool wasThisDown = (vk == VK_LWIN) ? wasLeftDown : wasRightDown;
+        if (!wasThisDown || g_win.leftDown || g_win.rightDown) {
           return CallNextHookEx(nullptr, nCode, wParam, lParam);
         }
         // Solo Win tap!
@@ -457,7 +477,7 @@ LRESULT CALLBACK BrokerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
   return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-void RunPipeServer(HWND msgHwnd) {
+void RunPipeServer(HWND msgHwnd, HANDLE stopEvent) {
   PSECURITY_DESCRIPTOR sd = nullptr;
   const auto userSid = feathercast::input_broker::CurrentUserSid();
   if (userSid.empty()) {
@@ -490,6 +510,13 @@ void RunPipeServer(HWND msgHwnd) {
   const std::wstring expectedClientPath =
       (std::filesystem::path(selfPath).parent_path() / L"FeatherCast.exe").wstring();
 
+  HANDLE ioEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (!ioEvent) {
+    LocalFree(sd);
+    PostMessageW(msgHwnd, WM_QUIT, 0, 0);
+    return;
+  }
+
   // The instance is created once, as the first one for this name, and kept for
   // the life of the broker. Another process can therefore neither create the
   // name before the broker nor take it over between two connections; if the
@@ -498,28 +525,75 @@ void RunPipeServer(HWND msgHwnd) {
   for (int attempt = 0; attempt < 10 && !g_stopPipeServer.load(); ++attempt) {
     pipe = CreateNamedPipeW(
         kPipeName.c_str(),
-        PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
         PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
         1,
         1024, 1024, 0,
         &sa);
     if (pipe != INVALID_HANDLE_VALUE) break;
-    Sleep(200);
+    if (stopEvent && WaitForSingleObject(stopEvent, 200) == WAIT_OBJECT_0) break;
   }
   if (pipe == INVALID_HANDLE_VALUE) {
     AppendBrokerLog(L"[Broker] Could not create the first pipe instance. Exiting.\n");
+    CloseHandle(ioEvent);
     LocalFree(sd);
-    PostMessageW(msgHwnd, WM_QUIT, 0, 0);
+    if (!g_stopPipeServer.load()) PostMessageW(msgHwnd, WM_QUIT, 0, 0);
     return;
   }
+
+  auto waitOverlapped = [&](OVERLAPPED& ov, DWORD& bytes) -> bool {
+    HANDLE handles[2] = {stopEvent, ioEvent};
+    const DWORD wait = WaitForMultipleObjects(
+        stopEvent ? 2u : 1u, stopEvent ? handles : &ioEvent, FALSE, INFINITE);
+    const DWORD ioIndex = stopEvent ? WAIT_OBJECT_0 + 1 : WAIT_OBJECT_0;
+    if (wait != ioIndex) {
+      CancelIoEx(pipe, &ov);
+      DWORD ignored = 0;
+      GetOverlappedResult(pipe, &ov, &ignored, TRUE);
+      return false;
+    }
+    return GetOverlappedResult(pipe, &ov, &bytes, FALSE) != FALSE;
+  };
+
+  auto connectClient = [&]() -> bool {
+    ResetEvent(ioEvent);
+    OVERLAPPED ov{};
+    ov.hEvent = ioEvent;
+    if (ConnectNamedPipe(pipe, &ov)) return true;
+    const DWORD err = GetLastError();
+    if (err == ERROR_PIPE_CONNECTED) return true;
+    if (err != ERROR_IO_PENDING) return false;
+    DWORD unused = 0;
+    return waitOverlapped(ov, unused);
+  };
+
+  auto readMessage = [&](void* buffer, DWORD size, DWORD& bytesRead) -> bool {
+    ResetEvent(ioEvent);
+    OVERLAPPED ov{};
+    ov.hEvent = ioEvent;
+    bytesRead = 0;
+    if (ReadFile(pipe, buffer, size, &bytesRead, &ov)) return true;
+    if (GetLastError() != ERROR_IO_PENDING) return false;
+    return waitOverlapped(ov, bytesRead);
+  };
+
+  auto writeMessage = [&](const void* buffer, DWORD size, DWORD& bytesWritten) -> bool {
+    ResetEvent(ioEvent);
+    OVERLAPPED ov{};
+    ov.hEvent = ioEvent;
+    bytesWritten = 0;
+    if (WriteFile(pipe, buffer, size, &bytesWritten, &ov)) return true;
+    if (GetLastError() != ERROR_IO_PENDING) return false;
+    return waitOverlapped(ov, bytesWritten);
+  };
 
   while (!g_stopPipeServer.load()) {
     AppendBrokerLog(L"[Broker] Named pipe listening for FeatherCast...\n");
 
-    const BOOL connected = ConnectNamedPipe(pipe, nullptr) ? TRUE : (GetLastError() == ERROR_PIPE_CONNECTED);
-    if (!connected) {
+    if (!connectClient()) {
+      if (g_stopPipeServer.load()) break;
       DisconnectNamedPipe(pipe);
-      Sleep(50);
+      if (stopEvent && WaitForSingleObject(stopEvent, 50) == WAIT_OBJECT_0) break;
       continue;
     }
 
@@ -529,12 +603,12 @@ void RunPipeServer(HWND msgHwnd) {
     DWORD windowPid = 0;
     DWORD ackWritten = 0;
     const DWORD ack = feathercast::input_broker::kRegistrationAccepted;
-    if (ReadFile(pipe, &reg, sizeof(reg), &read, nullptr) && read == sizeof(reg) &&
+    if (readMessage(&reg, sizeof(reg), read) && read == sizeof(reg) &&
         GetNamedPipeClientProcessId(pipe, &clientPid) && clientPid == reg.pid &&
         GetWindowThreadProcessId(reinterpret_cast<HWND>(reg.hwnd), &windowPid) == reg.threadId &&
         windowPid == reg.pid &&
         PathsEqualIgnoreCase(ProcessPath(reg.pid), expectedClientPath) &&
-        WriteFile(pipe, &ack, sizeof(ack), &ackWritten, nullptr) &&
+        writeMessage(&ack, sizeof(ack), ackWritten) &&
         ackWritten == sizeof(ack)) {
       {
         std::lock_guard lock(g_appMutex);
@@ -542,7 +616,6 @@ void RunPipeServer(HWND msgHwnd) {
         g_winShortcutEnabled.store(reg.winShortcutEnabled != 0);
         g_shortcutGeneration.fetch_add(1);
         g_appConnected = true;
-        g_activePipe.store(pipe);
       }
 
       if (VerboseBrokerLogging()) {
@@ -554,11 +627,12 @@ void RunPipeServer(HWND msgHwnd) {
       SetProcessWorkingSetSizeEx(GetCurrentProcess(), static_cast<SIZE_T>(-1),
                                  static_cast<SIZE_T>(-1), 0);
 
-      // Commands are message framed; blocking here applies shortcut changes promptly.
+      // Commands are message framed; overlapped wait applies shortcut changes
+      // promptly while still unblocking immediately on broker shutdown.
       while (!g_stopPipeServer.load()) {
         BrokerCommand command{};
         DWORD bytesRead = 0;
-        if (!ReadFile(pipe, &command, sizeof(command), &bytesRead, nullptr) ||
+        if (!readMessage(&command, sizeof(command), bytesRead) ||
             bytesRead != sizeof(command)) break;
         if (command == BrokerCommand::Shutdown) {
           AppendBrokerLog(L"[Broker] Received SHUTDOWN from app\n");
@@ -575,7 +649,6 @@ void RunPipeServer(HWND msgHwnd) {
         std::lock_guard lock(g_appMutex);
         g_appConnected = false;
         g_winShortcutEnabled = false;
-        g_activePipe.store(INVALID_HANDLE_VALUE);
         g_appReg = {};
       }
       AppendBrokerLog(L"[Broker] App disconnected. Exiting broker.\n");
@@ -584,18 +657,23 @@ void RunPipeServer(HWND msgHwnd) {
       pipe = INVALID_HANDLE_VALUE;
 
       // When the connected app exits or disconnects, the broker exits cleanly too
-      if (msgHwnd) {
+      if (msgHwnd && !g_stopPipeServer.load()) {
         PostMessageW(msgHwnd, WM_QUIT, 0, 0);
       }
       break;
     }
 
+    if (g_stopPipeServer.load()) break;
     // Not the FeatherCast next to this broker: drop the client, keep the pipe.
     AppendBrokerLog(L"[Broker] Rejected a client that is not the FeatherCast next to this broker\n");
     DisconnectNamedPipe(pipe);
   }
 
-  if (pipe != INVALID_HANDLE_VALUE) CloseHandle(pipe);
+  if (pipe != INVALID_HANDLE_VALUE) {
+    DisconnectNamedPipe(pipe);
+    CloseHandle(pipe);
+  }
+  CloseHandle(ioEvent);
   if (sd) LocalFree(sd);
 }
 
@@ -653,10 +731,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int) {
   g_hook = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyboardProc, hInstance, 0);
   const DWORD hookErr = GetLastError();
 
-  wchar_t logBuf[256]{};
-  swprintf_s(logBuf, L"[Broker] Hook installed: hook=%p err=%lu tid=%lu msgHwnd=%p\n",
-             g_hook, hookErr, g_mainThreadId, g_msgHwnd);
-  AppendBrokerLog(logBuf);
+  if (VerboseBrokerLogging()) {
+    wchar_t logBuf[256]{};
+    swprintf_s(logBuf, L"[Broker] Hook installed: hook=%p err=%lu tid=%lu msgHwnd=%p\n",
+               g_hook, hookErr, g_mainThreadId, g_msgHwnd);
+    AppendBrokerLog(logBuf);
+  }
 
   if (!g_hook) {
     if (g_msgHwnd) DestroyWindow(g_msgHwnd);
@@ -669,8 +749,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int) {
 
   // Start named pipe server on a background thread
   g_stopPipeServer.store(false);
-  std::thread pipeThread([msgHwnd = g_msgHwnd]() {
-    RunPipeServer(msgHwnd);
+  g_stopPipeEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  std::thread pipeThread([msgHwnd = g_msgHwnd, stopEvent = g_stopPipeEvent]() {
+    RunPipeServer(msgHwnd, stopEvent);
   });
 
   // Run Win32 message loop on the main thread
@@ -682,18 +763,18 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int) {
 
   // Cleanup
   g_stopPipeServer.store(true);
+  if (g_stopPipeEvent) SetEvent(g_stopPipeEvent);
   if (g_hook) {
     UnhookWindowsHookEx(g_hook);
     g_hook = nullptr;
   }
 
-  HANDLE curPipe = g_activePipe.load();
-  if (curPipe != INVALID_HANDLE_VALUE) {
-    DisconnectNamedPipe(curPipe);
-  }
-
   if (pipeThread.joinable()) {
     pipeThread.join();
+  }
+  if (g_stopPipeEvent) {
+    CloseHandle(g_stopPipeEvent);
+    g_stopPipeEvent = nullptr;
   }
 
   if (g_msgHwnd) DestroyWindow(g_msgHwnd);

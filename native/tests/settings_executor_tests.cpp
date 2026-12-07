@@ -122,6 +122,9 @@ int main() {
     assert(recovered.persistenceAllowed);
     assert(!recovered.preservedPath.empty());
     assert(std::filesystem::exists(recovered.preservedPath));
+    // Corrupt settings.json must actually be renamed away on Windows once the
+    // read handle is closed, rather than falling back to copy_file.
+    assert(!std::filesystem::exists(path));
     assert(!recovered.value.clipboardHistoryEnabled);
     assert(!recovered.value.fileIndexEnabled);
 
@@ -141,6 +144,7 @@ int main() {
     assert(emptyRecovered.status == settings::ParseStatus::Invalid);
     assert(emptyRecovered.persistenceAllowed);
     assert(std::filesystem::exists(emptyRecovered.preservedPath));
+    assert(!std::filesystem::exists(emptyPath));
 
     const auto futurePath = root / L"future-settings.json";
     {

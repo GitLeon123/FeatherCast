@@ -230,8 +230,8 @@ target_link_libraries(FeatherCast PRIVATE
   crypt32
 )
 if(MSVC)
-  # Defer loading feature-gated system DLLs until the feature is actually used,
-  # keeping hidden-idle working set and startup DLL load cost low.
+  # Defer loading feature-gated and graphics/accessibility system DLLs until
+  # actually used, keeping hidden-idle working set and startup DLL load cost low.
   target_link_libraries(FeatherCast PRIVATE delayimp)
   target_link_options(FeatherCast PRIVATE
     "/DELAYLOAD:mfplat.dll"
@@ -241,6 +241,24 @@ if(MSVC)
     "/DELAYLOAD:ws2_32.dll"
     "/DELAYLOAD:iphlpapi.dll"
     "/DELAYLOAD:powrprof.dll"
+    "/DELAYLOAD:d2d1.dll"
+    "/DELAYLOAD:d3d11.dll"
+    "/DELAYLOAD:dcomp.dll"
+    "/DELAYLOAD:DWrite.dll"
+    "/DELAYLOAD:dwmapi.dll"
+    "/DELAYLOAD:OLEACC.dll"
+    "/DELAYLOAD:ext-ms-win-uiacore-l1-1-0.dll"
+    "/DELAYLOAD:ext-ms-win-uiacore-l1-1-1.dll"
+    "/DELAYLOAD:COMDLG32.dll"
+    "/DELAYLOAD:COMCTL32.dll"
+    "/DELAYLOAD:UxTheme.dll"
+    "/DELAYLOAD:CRYPT32.dll"
+    "/DELAYLOAD:bcrypt.dll"
+    "/DELAYLOAD:IMM32.dll"
+    "/DELAYLOAD:Normaliz.dll"
+    "/DELAYLOAD:OLEAUT32.dll"
+    "/DELAYLOAD:api-ms-win-core-winrt-l1-1-0.dll"
+    "/DELAYLOAD:api-ms-win-core-winrt-error-l1-1-1.dll"
   )
 endif()
 

@@ -20,12 +20,19 @@ import java.io.File
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /** Saves files sent from the PC to Download/FeatherCast and announces them. */
 object IncomingFiles {
     const val CHANNEL_ID = "files"
     private const val FOLDER = "FeatherCast"
-    private var nextNotificationId = 1000
+    private val nextNotificationId = AtomicInteger(1000)
+
+    data class PendingDownload(
+        val name: String,
+        val uri: Uri,
+        val output: java.io.OutputStream,
+    )
 
     /** Before Android 10 writing to Download needs the storage permission. */
     fun needsPermission(context: Context): Boolean =
@@ -91,6 +98,57 @@ object IncomingFiles {
     }
 
     @androidx.annotation.RequiresApi(29)
+    fun openPendingDownload(context: Context, rawName: String): PendingDownload {
+        val name = sanitize(rawName)
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, name)
+            put(MediaStore.Downloads.MIME_TYPE, mimeType(name))
+            put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/$FOLDER")
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        val uri = try {
+            resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+        } catch (_: SecurityException) {
+            throw IOException("FeatherCast may not save files on this phone.")
+        } ?: throw IOException("Could not create $name in Downloads.")
+        val output = try {
+            resolver.openOutputStream(uri)
+        } catch (error: Exception) {
+            runCatching { resolver.delete(uri, null, null) }
+            throw error as? IOException ?: IOException("Could not write $name.")
+        } ?: run {
+            runCatching { resolver.delete(uri, null, null) }
+            throw IOException("Could not write $name.")
+        }
+        return PendingDownload(name, uri, output)
+    }
+
+    @androidx.annotation.RequiresApi(29)
+    fun publishPendingDownload(context: Context, pending: PendingDownload) {
+        try {
+            pending.output.close()
+            val updated = context.contentResolver.update(
+                pending.uri,
+                ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) },
+                null,
+                null,
+            )
+            if (updated <= 0) throw IOException("Could not save ${pending.name}.")
+        } catch (error: Exception) {
+            runCatching { context.contentResolver.delete(pending.uri, null, null) }
+            throw error as? IOException ?: IOException("Could not save ${pending.name}.")
+        }
+        announce(context, pending.name, pending.uri)
+    }
+
+    @androidx.annotation.RequiresApi(29)
+    fun abortPendingDownload(context: Context, pending: PendingDownload) {
+        runCatching { pending.output.close() }
+        runCatching { context.contentResolver.delete(pending.uri, null, null) }
+    }
+
+    @androidx.annotation.RequiresApi(29)
     private fun saveToMediaStore(context: Context, name: String, input: java.io.InputStream, cancelled: () -> Boolean): Uri {
         val resolver = context.contentResolver
         val values = ContentValues().apply {
@@ -150,20 +208,21 @@ object IncomingFiles {
             .setContentTitle("Received $name")
             .setContentText("Saved to Download/$FOLDER")
             .setAutoCancel(true)
+        val notificationId = nextNotificationId.getAndIncrement()
         if (uri != null) {
             val open = Intent(Intent.ACTION_VIEW)
                 .setDataAndType(uri, mimeType(name))
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
             builder.setContentIntent(
                 PendingIntent.getActivity(
-                    context, nextNotificationId,
+                    context, notificationId,
                     Intent.createChooser(open, "Open $name").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                     PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
                 ),
             )
         }
         try {
-            manager.notify(nextNotificationId++, builder.build())
+            manager.notify(notificationId, builder.build())
         } catch (_: SecurityException) {
         }
     }

@@ -118,10 +118,12 @@ inline Rect Compute(Layout layout, const Rect& window,
       int top = targetWorkArea.top +
                 static_cast<int>(normalizedCenterY * targetWorkArea.Height()) -
                 targetHeight / 2;
-      left = std::clamp(left, targetWorkArea.left,
-                        targetWorkArea.right - targetWidth);
-      top = std::clamp(top, targetWorkArea.top,
-                       targetWorkArea.bottom - targetHeight);
+      const int maxLeft = std::max(targetWorkArea.left,
+                                   targetWorkArea.right - targetWidth);
+      const int maxTop = std::max(targetWorkArea.top,
+                                  targetWorkArea.bottom - targetHeight);
+      left = std::clamp(left, targetWorkArea.left, maxLeft);
+      top = std::clamp(top, targetWorkArea.top, maxTop);
       return {left, top, left + targetWidth, top + targetHeight};
     }
   }

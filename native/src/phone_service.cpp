@@ -22,11 +22,12 @@ namespace feathercast::phone {
 namespace {
 
 constexpr long long kPairingLifetimeMs = 5 * 60 * 1000;
-constexpr DWORD kSessionIdleTimeoutMs = 75 * 1000;
-// The phone pings every 20 seconds while it runs, but its timers stop while it
-// sleeps. After this long without a frame from it the PC pings instead; the
-// frame wakes the phone, which answers, so neither read timeout ends the link.
-constexpr long long kKeepAliveAfterMs = 25 * 1000;
+constexpr DWORD kSessionIdleTimeoutMs = 105 * 1000;
+// The phone pings when idle, but its timers stop while it sleeps. After this
+// long without a frame from it the PC pings instead; the frame wakes the phone,
+// which answers, so neither read timeout ends the link.
+constexpr long long kKeepAliveAfterMs = 45 * 1000;
+constexpr DWORD kScreenIdleTimeoutMs = 15 * 1000;
 constexpr auto kHandshakeTimeout = std::chrono::seconds(20);
 constexpr auto kHttpTransferTimeout = std::chrono::minutes(5);
 constexpr DWORD kHttpSendTimeoutMs = 30 * 1000;
@@ -44,7 +45,9 @@ constexpr std::size_t kMaxQueuedBytes = 64 * 1024 * 1024;
 // answer photo.full with an error), so requests that get no answer end with
 // an error instead of spinning forever.
 constexpr long long kRequestTimeoutMs = 2 * 60 * 1000;
-constexpr auto kBeaconInterval = std::chrono::seconds(3);
+constexpr long long kBeaconBurstDurationMs = 60 * 1000;
+constexpr long long kBeaconMinIntervalMs = 3 * 1000;
+constexpr long long kBeaconMaxIntervalMs = 60 * 1000;
 
 long long NowMs() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -579,50 +582,64 @@ bool PhoneService::Start(ServiceConfig config, std::string* error) {
   }
   port_ = ntohs(local.sin_port);
   const WSAEVENT acceptEvent = WSACreateEvent();
-  if (acceptEvent == WSA_INVALID_EVENT ||
+  const WSAEVENT wakeEvent = WSACreateEvent();
+  if (acceptEvent == WSA_INVALID_EVENT || wakeEvent == WSA_INVALID_EVENT ||
       WSAEventSelect(listener, acceptEvent, FD_ACCEPT | FD_CLOSE) == SOCKET_ERROR) {
     if (acceptEvent != WSA_INVALID_EVENT) WSACloseEvent(acceptEvent);
+    if (wakeEvent != WSA_INVALID_EVENT) WSACloseEvent(wakeEvent);
     closesocket(listener);
     return fail("Could not monitor the phone link port.");
   }
-  acceptEvent_ = acceptEvent;
-  listenSocket_ = listener;
+  {
+    std::lock_guard lock(mutex_);
+    acceptEvent_ = acceptEvent;
+    wakeEvent_ = wakeEvent;
+    listenSocket_ = listener;
+    beaconBurstUntilMs_ = SteadyMs() + kBeaconBurstDurationMs;
+    beaconImmediate_ = true;
+    screenSendExited_ = false;
+  }
   running_ = true;
-  acceptThread_ = std::jthread([this](std::stop_token stop) { AcceptLoop(stop); });
-  beaconThread_ = std::jthread([this](std::stop_token stop) { BeaconLoop(stop); });
-  // screenSendThread_ is spawned lazily on first StartScreen() call.
+  serviceThread_ = std::jthread([this](std::stop_token stop) { ServiceLoop(stop); });
+  // screenSendThread_ is spawned lazily on first StartScreen() call and exits when idle.
   return true;
 }
 
 void PhoneService::Stop() {
   if (!running_.exchange(false)) return;
-  acceptThread_.request_stop();
-  if (acceptEvent_) WSASetEvent(acceptEvent_);
-  beaconThread_.request_stop();
-  beaconWake_.notify_all();
-  // The accept loop checks running_ before adding workers. Join it before
-  // collecting workers or closing the listener it is still using.
-  if (acceptThread_.joinable()) acceptThread_.join();
-  closesocket(static_cast<SOCKET>(listenSocket_));
-  listenSocket_ = ~std::uintptr_t{0};
-  if (acceptEvent_) WSACloseEvent(acceptEvent_);
-  acceptEvent_ = nullptr;
-  std::vector<Worker> workers;
-  std::jthread screenSend;
+  serviceThread_.request_stop();
   {
     std::lock_guard lock(mutex_);
+    if (acceptEvent_) WSASetEvent(acceptEvent_);
+    if (wakeEvent_) WSASetEvent(wakeEvent_);
+  }
+  // The service loop checks running_ before adding workers. Join it before
+  // collecting workers or closing the listener it is still using.
+  if (serviceThread_.joinable()) serviceThread_.join();
+  closesocket(static_cast<SOCKET>(listenSocket_));
+  listenSocket_ = ~std::uintptr_t{0};
+  std::vector<Worker> workers;
+  std::jthread screenSend;
+  WSAEVENT oldAccept = nullptr;
+  WSAEVENT oldWake = nullptr;
+  {
+    std::lock_guard lock(mutex_);
+    oldAccept = static_cast<WSAEVENT>(std::exchange(acceptEvent_, nullptr));
+    oldWake = static_cast<WSAEVENT>(std::exchange(wakeEvent_, nullptr));
     for (const auto& session : sessions_) session->Close();
     workers = std::move(workers_);
     workers_.clear();
     screenSend = std::move(screenSendThread_);
+    screenSendExited_ = false;
   }
-  if (beaconThread_.joinable()) beaconThread_.join();
+  if (oldAccept) WSACloseEvent(oldAccept);
+  if (oldWake) WSACloseEvent(oldWake);
   if (screenSend.joinable()) {
     screenSend.request_stop();
     screenWake_.notify_all();
     screenSend.join();
   }
-  workers.clear();  // joins
+  workers.clear();  // joins outside mutex_
   // Sessions are released outside the lock; their destructors join writers.
   std::vector<std::shared_ptr<Session>> ended;
   std::deque<std::pair<std::shared_ptr<Session>, std::string>> commands;
@@ -643,6 +660,8 @@ void PhoneService::Stop() {
     pairingExpiresAt_ = 0;
     pendingPhotos_.clear();
     pendingFiles_.clear();
+    beaconBurstUntilMs_ = 0;
+    beaconImmediate_ = false;
   }
 }
 
@@ -658,8 +677,14 @@ PhoneService::StateLoad PhoneService::LoadState() {
   if (status.type() == std::filesystem::file_type::not_found) return StateLoad::Missing;
   const auto sealed = ReadFileBytes(config_.stateFile);
   if (!sealed) return StateLoad::Failed;
-  const auto plain = crypto::Unprotect(*sealed);
+  auto plain = crypto::Unprotect(*sealed);
   if (!plain) return StateLoad::Failed;
+  struct ZeroGuard {
+    Bytes& bytes;
+    ~ZeroGuard() {
+      if (!bytes.empty()) SecureZeroMemory(bytes.data(), bytes.size());
+    }
+  } zeroPlain{*plain};
   const auto root = json::Parse(std::string_view(
       reinterpret_cast<const char*>(plain->data()), plain->size()));
   if (!root || root->type != json::Value::Type::Object) return StateLoad::Failed;
@@ -750,9 +775,10 @@ std::string PhoneService::CreatePairingUri() {
     invite.pcId = pcId_;
     invite.pcPublicKey = pcPublicKey_;
     invite.token = pairingToken_;
-    ++beaconRevision_;
+    beaconBurstUntilMs_ = SteadyMs() + kPairingLifetimeMs;
+    beaconImmediate_ = true;
+    if (wakeEvent_) WSASetEvent(wakeEvent_);
   }
-  beaconWake_.notify_all();
   return BuildPairingUri(invite);
 }
 
@@ -775,9 +801,8 @@ void PhoneService::Forget(const std::string& deviceId) {
     for (const auto& session : sessions_) {
       if (session->deviceId == deviceId) session->Close();
     }
-    ++beaconRevision_;
+    if (wakeEvent_) WSASetEvent(wakeEvent_);
   }
-  beaconWake_.notify_all();
   if (!SaveState()) {
     Event event;
     event.text = "Could not save the removed pairing. It may return after restarting FeatherCast.";
@@ -797,7 +822,7 @@ bool PhoneService::CanSendFile() const {
     return false;
   }
   const auto busy = std::count_if(workers_.begin(), workers_.end(),
-                                  [](const Worker& worker) { return !worker.done->load(); });
+                                  [](const Worker& worker) { return worker.busy->load(); });
   return static_cast<std::size_t>(busy) < kMaxWorkers;
 }
 
@@ -847,9 +872,8 @@ bool PhoneService::RequestPhoto(const std::string& id) {
   {
     std::lock_guard lock(mutex_);
     pendingPhotos_[id] = SteadyMs() + kRequestTimeoutMs;
-    ++beaconRevision_;
+    if (wakeEvent_) WSASetEvent(wakeEvent_);
   }
-  beaconWake_.notify_all();
   if (Send(message::PhotoRequest(id))) return true;
   std::lock_guard lock(mutex_);
   pendingPhotos_.erase(id);
@@ -880,113 +904,144 @@ std::string PhoneService::SendFile(const std::wstring& path, std::string* error)
   if (size > static_cast<std::uintmax_t>(transfer::kMaximumBytes)) return fail("The file is larger than 8 GB.");
   const std::string id = HexEncode(crypto::RandomBytes(6));
   const std::string name = Narrow(file.filename().wstring());
+  auto busyFlag = std::make_shared<std::atomic<bool>>(true);
   auto done = std::make_shared<std::atomic<bool>>(false);
-  std::lock_guard lock(mutex_);
-  if (!running_) return fail("Phone Connection is off.");
-  const auto session = active_;
-  if (!session) return fail("Your phone is not connected.");
-  const bool stream = session->fileStreamSupported.load();
-  if (!stream && size > kMaxTransferBytes) return fail("Update the phone app to send files larger than 40 MB.");
-  const auto epoch = session->transferEpoch.load();
-  if (session->outgoingTransfers.fetch_add(1) >= transfer::kMaximumConcurrent) {
-    --session->outgoingTransfers;
-    return fail("Up to four files can be sent at once. Wait for a transfer to finish.");
-  }
-  const auto cancelled = std::make_shared<std::atomic<bool>>(false);
+  // Join finished workers outside mutex_ to prevent lock-order deadlock if a
+  // finishing worker's Emit() callback calls back into PhoneService.
+  std::vector<Worker> finished;
   {
-    std::lock_guard cancellationLock(session->cancellationMutex);
-    session->cancellations[id] = cancelled;
-    session->receipts.Expect(id);
-  }
-  std::erase_if(workers_, [](const Worker& worker) { return worker.done->load(); });
-  if (workers_.size() >= kMaxWorkers) {
-    --session->outgoingTransfers;
-    std::lock_guard cancellationLock(session->cancellationMutex);
-    session->cancellations.erase(id);
-    session->receipts.Settle(id);
-    return fail("Too many phone transfers are in progress.");
-  }
-  workers_.push_back(Worker{
-      std::jthread([this, path, id, name, done, session, stream, epoch, size, cancelled] {
-        struct Cleanup {
-          PhoneService* service;
-          std::shared_ptr<Session> session;
-          std::string id;
-          ~Cleanup() {
-            --session->outgoingTransfers;
+    std::lock_guard lock(mutex_);
+    if (!running_) return fail("Phone Connection is off.");
+    const auto session = active_;
+    if (!session) return fail("Your phone is not connected.");
+    const bool stream = session->fileStreamSupported.load();
+    if (!stream && size > kMaxTransferBytes) return fail("Update the phone app to send files larger than 40 MB.");
+    const auto epoch = session->transferEpoch.load();
+    if (session->outgoingTransfers.fetch_add(1) >= transfer::kMaximumConcurrent) {
+      --session->outgoingTransfers;
+      return fail("Up to four files can be sent at once. Wait for a transfer to finish.");
+    }
+    const auto cancelled = std::make_shared<std::atomic<bool>>(false);
+    {
+      std::lock_guard cancellationLock(session->cancellationMutex);
+      session->cancellations[id] = cancelled;
+      session->receipts.Expect(id);
+    }
+    auto it = workers_.begin();
+    while (it != workers_.end()) {
+      if (it->done->load()) {
+        finished.push_back(std::move(*it));
+        it = workers_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    const auto busyCount = static_cast<std::size_t>(std::count_if(
+        workers_.begin(), workers_.end(),
+        [](const Worker& worker) { return worker.busy->load(); }));
+    if (busyCount >= kMaxWorkers || workers_.size() >= kMaxWorkers * 2) {
+      --session->outgoingTransfers;
+      std::lock_guard cancellationLock(session->cancellationMutex);
+      session->cancellations.erase(id);
+      session->receipts.Settle(id);
+      return fail("Too many phone transfers are in progress.");
+    }
+    workers_.push_back(Worker{
+        std::jthread([this, path, id, name, busyFlag, done, session, stream, epoch, size, cancelled] {
+          struct Cleanup {
+            PhoneService* service;
+            std::shared_ptr<Session> session;
+            std::string id;
+            std::shared_ptr<std::atomic<bool>> busyFlag;
+            std::shared_ptr<std::atomic<bool>> done;
+            ~Cleanup() {
+              --session->outgoingTransfers;
+              {
+                std::lock_guard lock(session->cancellationMutex);
+                session->cancellations.erase(id);
+              }
+              // Free the logical slot before announcing so CanSendFile() sees it,
+              // but only mark `done` after Emit() returns so no caller can join
+              // this thread while Emit() is still on the stack.
+              busyFlag->store(false);
+              if (service->running_) {
+                Event freed;
+                freed.kind = EventKind::SendSlotFree;
+                service->Emit(std::move(freed));
+              }
+              done->store(true);
+              std::lock_guard lock(service->mutex_);
+              if (service->wakeEvent_) WSASetEvent(service->wakeEvent_);
+            }
+          } cleanup{this, session, id, busyFlag, done};
+          if (stream) {
+            std::ifstream file(std::filesystem::path(path), std::ios::binary);
+            bool ok = static_cast<bool>(file) && SendToSession(session,
+                Json("file.begin").Str("id", id).Str("name", name)
+                    .Str("purpose", "file").Int("size", static_cast<long long>(size)).Build(), {}, true);
+            long long offset = 0;
+            int lastPercent = -1;
+            while (ok && offset < static_cast<long long>(size) && session->transferEpoch.load() == epoch && !cancelled->load()) {
+              Bytes bytes(static_cast<std::size_t>(std::min<long long>(
+                  static_cast<long long>(transfer::kChunkBytes), static_cast<long long>(size) - offset)));
+              file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+              ok = file.gcount() == static_cast<std::streamsize>(bytes.size());
+              if (ok) ok = SendToSession(session, Json("file.chunk").Str("id", id).Int("offset", offset).Build(), std::move(bytes), true);
+              if (!ok) break;
+              offset += file.gcount();
+              const int percent = size == 0 ? 100 : static_cast<int>(offset * 100 / static_cast<long long>(size));
+              if (percent != lastPercent) {
+                lastPercent = percent;
+                if (running_) {
+                  Event progress;
+                  progress.kind = EventKind::TransferProgress;
+                  progress.id = id;
+                  progress.photo.name = name;
+                  progress.transferredBytes = offset;
+                  progress.totalBytes = static_cast<long long>(size);
+                  Emit(std::move(progress));
+                }
+              }
+            }
+            ok = ok && session->transferEpoch.load() == epoch && !cancelled->load() && offset == static_cast<long long>(size);
+            if (ok) ok = SendToSession(session, Json("file.end").Str("id", id).Build(), {}, true);
+            bool answered = false;  // the phone refused the file and its receipt said why
+            if (!ok) {
+              std::lock_guard lock(session->cancellationMutex);
+              answered = !session->receipts.Settle(id);
+            }
+            if (!ok && !answered) {
+              SendToSession(session, Json("file.cancel").Str("id", id).Build());
+              if (running_) {
+                Event error;
+                error.kind = EventKind::Error;
+                error.id = id;
+                error.text = session->transferEpoch.load() != epoch || cancelled->load() ? "File transfer cancelled." : "Could not send " + name + ".";
+                Emit(std::move(error));
+              }
+            }
+            return;
+          }
+          auto bytes = ReadFileBytes(path, kMaxTransferBytes);
+          const bool read = bytes.has_value();
+          // Waits until the file was written to the connection or the link failed.
+          if (!read || !SendToSession(session, message::FileSend(id, name), std::move(*bytes), true)) {
             {
               std::lock_guard lock(session->cancellationMutex);
-              session->cancellations.erase(id);
+              session->receipts.Settle(id);
             }
-            // Runs after done is set, so CanSendFile already sees the slot free.
-            Event freed;
-            freed.kind = EventKind::SendSlotFree;
-            service->Emit(std::move(freed));
-          }
-        } cleanup{this, session, id};
-        if (stream) {
-          std::ifstream file(std::filesystem::path(path), std::ios::binary);
-          bool ok = static_cast<bool>(file) && SendToSession(session,
-              Json("file.begin").Str("id", id).Str("name", name)
-                  .Str("purpose", "file").Int("size", static_cast<long long>(size)).Build(), {}, true);
-          long long offset = 0;
-          int lastPercent = -1;
-          while (ok && offset < static_cast<long long>(size) && session->transferEpoch.load() == epoch && !cancelled->load()) {
-            Bytes bytes(static_cast<std::size_t>(std::min<long long>(
-                static_cast<long long>(transfer::kChunkBytes), static_cast<long long>(size) - offset)));
-            file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-            ok = file.gcount() == static_cast<std::streamsize>(bytes.size());
-            if (ok) ok = SendToSession(session, Json("file.chunk").Str("id", id).Int("offset", offset).Build(), std::move(bytes), true);
-            if (!ok) break;
-            offset += file.gcount();
-            const int percent = size == 0 ? 100 : static_cast<int>(offset * 100 / static_cast<long long>(size));
-            if (percent != lastPercent) {
-              lastPercent = percent;
-              Event progress;
-              progress.kind = EventKind::TransferProgress;
-              progress.id = id;
-              progress.photo.name = name;
-              progress.transferredBytes = offset;
-              progress.totalBytes = static_cast<long long>(size);
-              Emit(std::move(progress));
+            if (running_) {
+              Event event;
+              event.kind = EventKind::Error;
+              event.id = id;
+              event.text = read ? "Could not send " + name + " to your phone."
+                                : "Could not read " + name + ".";
+              Emit(std::move(event));
             }
           }
-          ok = ok && session->transferEpoch.load() == epoch && !cancelled->load() && offset == static_cast<long long>(size);
-          if (ok) ok = SendToSession(session, Json("file.end").Str("id", id).Build(), {}, true);
-          bool answered = false;  // the phone refused the file and its receipt said why
-          if (!ok) {
-            std::lock_guard lock(session->cancellationMutex);
-            answered = !session->receipts.Settle(id);
-          }
-          if (!ok && !answered) {
-            SendToSession(session, Json("file.cancel").Str("id", id).Build());
-            Event error;
-            error.kind = EventKind::Error;
-            error.id = id;
-            error.text = session->transferEpoch.load() != epoch || cancelled->load() ? "File transfer cancelled." : "Could not send " + name + ".";
-            Emit(std::move(error));
-          }
-          done->store(true);
-          return;
-        }
-        auto bytes = ReadFileBytes(path, kMaxTransferBytes);
-        const bool read = bytes.has_value();
-        // Waits until the file was written to the connection or the link failed.
-        if (!read || !SendToSession(session, message::FileSend(id, name), std::move(*bytes), true)) {
-          {
-            std::lock_guard lock(session->cancellationMutex);
-            session->receipts.Settle(id);
-          }
-          Event event;
-          event.kind = EventKind::Error;
-          event.id = id;
-          event.text = read ? "Could not send " + name + " to your phone."
-                            : "Could not read " + name + ".";
-          Emit(std::move(event));
-        }
-        done->store(true);
-      }),
-      done});
+        }),
+        busyFlag, done});
+  }
   return id;
 }
 
@@ -1058,9 +1113,8 @@ bool PhoneService::RequestFile(const std::string& remotePath) {
     std::lock_guard lock(mutex_);
     pendingFiles_[remotePath] = PendingFile{
         NormalizeStoragePath(remotePath).value_or(remotePath), SteadyMs() + kRequestTimeoutMs};
-    ++beaconRevision_;
+    if (wakeEvent_) WSASetEvent(wakeEvent_);
   }
-  beaconWake_.notify_all();
   if (Send(message::FileRequest(remotePath))) return true;
   std::lock_guard lock(mutex_);
   pendingFiles_.erase(remotePath);
@@ -1159,19 +1213,30 @@ void PhoneService::EmitScreenState(std::string id, std::string state, std::strin
 std::string PhoneService::StartScreen(bool audio) {
   StopScreen();
   const auto id = HexEncode(crypto::RandomBytes(16));
-  {
-    std::lock_guard lock(mutex_);
-    if (!running_ || !active_ || screenCommands_.size() >= 8) return {};
-    if (!screenSendThread_.joinable()) {
-      screenSendThread_ = std::jthread([this](std::stop_token stop) { ScreenSendLoop(stop); });
+  for (;;) {
+    std::jthread finishedScreenThread;
+    {
+      std::lock_guard lock(mutex_);
+      if (!running_ || !active_ || screenCommands_.size() >= 8) return {};
+      if (screenSendThread_.joinable() && screenSendExited_) {
+        finishedScreenThread = std::move(screenSendThread_);
+        screenSendExited_ = false;
+      } else {
+        screenId_ = id;
+        screenKey_ = crypto::RandomBytes(32);
+        if (screenKey_.size() != 32) { screenId_.clear(); return {}; }
+        screenOwner_ = active_;
+        screenExpiresAt_ = SteadyMs() + kScreenRequestLifetimeMs;
+        screenCommands_.emplace_back(active_, Json("screen.start").Str("session", id)
+            .Str("key", Base64UrlEncode(screenKey_)).Bool("audio", audio).Build());
+        if (!screenSendThread_.joinable()) {
+          screenSendExited_ = false;
+          screenSendThread_ = std::jthread([this](std::stop_token stop) { ScreenSendLoop(stop); });
+        }
+        break;
+      }
     }
-    screenId_ = id;
-    screenKey_ = crypto::RandomBytes(32);
-    if (screenKey_.size() != 32) { screenId_.clear(); return {}; }
-    screenOwner_ = active_;
-    screenExpiresAt_ = SteadyMs() + kScreenRequestLifetimeMs;
-    screenCommands_.emplace_back(active_, Json("screen.start").Str("session", id)
-        .Str("key", Base64UrlEncode(screenKey_)).Bool("audio", audio).Build());
+    if (finishedScreenThread.joinable()) finishedScreenThread.join();
   }
   EmitScreenState(id, "pending", "Open FeatherCast on your phone and approve screen sharing. The request expires in 60 seconds.");
   screenWake_.notify_all();
@@ -1180,6 +1245,7 @@ std::string PhoneService::StartScreen(bool audio) {
 
 void PhoneService::StopScreen(bool report) {
   std::string id;
+  bool queuedStop = false;
   {
     std::lock_guard lock(mutex_);
     id = std::exchange(screenId_, {});
@@ -1191,6 +1257,27 @@ void PhoneService::StopScreen(bool report) {
     screen_.reset();
     if (!id.empty() && active_ && screenCommands_.size() < 8) {
       screenCommands_.emplace_back(active_, Json("screen.stop").Str("session", id).Build());
+      queuedStop = true;
+    }
+  }
+  if (queuedStop) {
+    for (;;) {
+      std::jthread finishedScreenThread;
+      {
+        std::lock_guard lock(mutex_);
+        if (!running_ || screenCommands_.empty()) break;
+        if (screenSendThread_.joinable() && screenSendExited_) {
+          finishedScreenThread = std::move(screenSendThread_);
+          screenSendExited_ = false;
+        } else {
+          if (!screenSendThread_.joinable()) {
+            screenSendExited_ = false;
+            screenSendThread_ = std::jthread([this](std::stop_token stop) { ScreenSendLoop(stop); });
+          }
+          break;
+        }
+      }
+      if (finishedScreenThread.joinable()) finishedScreenThread.join();
     }
   }
   if (report && !id.empty()) EmitScreenState(std::move(id), "stopped", "Screen sharing stopped.");
@@ -1227,6 +1314,12 @@ void PhoneService::ScreenSendLoop(std::stop_token stop) {
       std::unique_lock lock(mutex_);
       while (!stop.stop_requested() && screenCommands_.empty() &&
              screenInputs_.empty()) {
+        if (screenId_.empty() && !screen_) {
+          // No active or pending screen session and all commands drained: exit thread.
+          screenSendExited_ = true;
+          if (wakeEvent_) WSASetEvent(wakeEvent_);
+          return;
+        }
         const auto id = screenId_;
         const auto expiry = screenExpiresAt_;
         const auto connection = screen_.get();
@@ -1244,7 +1337,10 @@ void PhoneService::ScreenSendLoop(std::stop_token stop) {
           screenWake_.wait(lock, stop, changed);
         }
       }
-      if (stop.stop_requested()) break;
+      if (stop.stop_requested()) {
+        screenSendExited_ = true;
+        break;
+      }
       if (!screenId_.empty() && !screen_ && SteadyMs() >= screenExpiresAt_) {
         expired = std::exchange(screenId_, {});
         screenExpiresAt_ = 0;
@@ -1279,21 +1375,13 @@ void PhoneService::ScreenSendLoop(std::stop_token stop) {
 
 // ------------------------------------------------------------------ threads
 
-void PhoneService::AcceptLoop(std::stop_token stop) {
-  const SOCKET listener = static_cast<SOCKET>(listenSocket_);
-  const WSAEVENT event = acceptEvent_;
-  while (!stop.stop_requested()) {
-    if (WSAWaitForMultipleEvents(1, &event, FALSE, WSA_INFINITE, FALSE) !=
-            WSA_WAIT_EVENT_0 || stop.stop_requested()) break;
-    WSANETWORKEVENTS events{};
-    if (WSAEnumNetworkEvents(listener, event, &events) == SOCKET_ERROR ||
-        (events.lNetworkEvents & FD_CLOSE)) break;
-    if (!(events.lNetworkEvents & FD_ACCEPT)) continue;
-    if (events.iErrorCode[FD_ACCEPT_BIT] != 0) break;
+void PhoneService::AcceptPending(std::uintptr_t rawListener) {
+  const SOCKET listener = static_cast<SOCKET>(rawListener);
+  while (running_) {
     sockaddr_in peer{};
     int peerSize = sizeof(peer);
     const SOCKET client = accept(listener, reinterpret_cast<sockaddr*>(&peer), &peerSize);
-    if (client == INVALID_SOCKET) continue;
+    if (client == INVALID_SOCKET) break;
     const std::uint32_t address = peer.sin_addr.s_addr;
     // Accepted sockets inherit the listener's event association and
     // nonblocking mode. Session timeouts and I/O require a blocking socket.
@@ -1312,29 +1400,49 @@ void PhoneService::AcceptLoop(std::stop_token stop) {
     DWORD keepAliveBytes = 0;
     WSAIoctl(client, SIO_KEEPALIVE_VALS, &keepAlive, sizeof(keepAlive), nullptr, 0,
              &keepAliveBytes, nullptr, nullptr);
+    auto busyFlag = std::make_shared<std::atomic<bool>>(true);
     auto done = std::make_shared<std::atomic<bool>>(false);
-    std::lock_guard lock(mutex_);
-    std::erase_if(workers_, [](const Worker& worker) { return worker.done->load(); });
-    const auto fromAddress = pendingByAddress_.find(address);
-    if (!running_ || workers_.size() >= kMaxWorkers ||
-        pendingHandshakes_ >= kMaxPendingHandshakes ||
-        (fromAddress != pendingByAddress_.end() && fromAddress->second >= kMaxPendingPerAddress)) {
-      closesocket(client);
-      continue;
+    // Extract finished workers to join outside mutex_.
+    std::vector<Worker> finished;
+    {
+      std::lock_guard lock(mutex_);
+      auto it = workers_.begin();
+      while (it != workers_.end()) {
+        if (it->done->load()) {
+          finished.push_back(std::move(*it));
+          it = workers_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      const auto busyCount = static_cast<std::size_t>(std::count_if(
+          workers_.begin(), workers_.end(),
+          [](const Worker& worker) { return worker.busy->load(); }));
+      const auto fromAddress = pendingByAddress_.find(address);
+      if (!running_ || busyCount >= kMaxWorkers || workers_.size() >= kMaxWorkers * 2 ||
+          pendingHandshakes_ >= kMaxPendingHandshakes ||
+          (fromAddress != pendingByAddress_.end() && fromAddress->second >= kMaxPendingPerAddress)) {
+        closesocket(client);
+        continue;
+      }
+      ++pendingHandshakes_;  // released by ReleasePendingLocked
+      ++pendingByAddress_[address];
+      workers_.push_back(Worker{
+          std::jthread([this, client, address, busyFlag, done] {
+            HandleConnection(static_cast<std::uintptr_t>(client), address);
+            busyFlag->store(false);
+            done->store(true);
+            std::lock_guard lock(mutex_);
+            if (wakeEvent_) WSASetEvent(wakeEvent_);
+          }),
+          busyFlag, done});
     }
-    ++pendingHandshakes_;  // released by ReleasePendingLocked
-    ++pendingByAddress_[address];
-    workers_.push_back(Worker{
-        std::jthread([this, client, address, done] {
-          HandleConnection(static_cast<std::uintptr_t>(client), address);
-          done->store(true);
-        }),
-        done});
   }
 }
 
 void PhoneService::PruneFinishedWorkers() {
   std::vector<Worker> finished;
+  std::jthread finishedScreenThread;
   {
     std::lock_guard lock(mutex_);
     auto it = workers_.begin();
@@ -1346,40 +1454,81 @@ void PhoneService::PruneFinishedWorkers() {
         ++it;
       }
     }
+    if (screenSendThread_.joinable() && screenSendExited_) {
+      finishedScreenThread = std::move(screenSendThread_);
+      screenSendExited_ = false;
+    }
   }
   // Destructors join outside mutex_.
 }
 
-void PhoneService::BeaconLoop(std::stop_token stop) {
-  // Without a socket the loop keeps running: it also expires timed-out
-  // photo and file requests and sends keep-alive pings.
-  SOCKET udp = INVALID_SOCKET;
-  HANDLE interfaceNotify = nullptr;
-  std::atomic<bool> adaptersDirty{true};
-  std::vector<ULONG> cachedTargets;
-  long long lastAdapterRefreshMs = 0;
+void PhoneService::ServiceLoop(std::stop_token stop) {
+  const SOCKET listener = static_cast<SOCKET>(listenSocket_);
+  const WSAEVENT acceptEvent = static_cast<WSAEVENT>(acceptEvent_);
+  const WSAEVENT wakeEvent = static_cast<WSAEVENT>(wakeEvent_);
+
+  struct InterfaceWatch {
+    std::atomic<bool> dirty{true};
+    std::atomic<bool> changed{false};
+    WSAEVENT wakeEvent = nullptr;
+  } watch;
+  watch.wakeEvent = wakeEvent;
 
   const auto onInterfaceChange = [](PVOID context, PMIB_IPINTERFACE_ROW,
                                     MIB_NOTIFICATION_TYPE) {
-    static_cast<std::atomic<bool>*>(context)->store(true, std::memory_order_release);
+    auto* state = static_cast<InterfaceWatch*>(context);
+    state->dirty.store(true, std::memory_order_release);
+    state->changed.store(true, std::memory_order_release);
+    if (state->wakeEvent) WSASetEvent(state->wakeEvent);
   };
 
+  SOCKET udp = INVALID_SOCKET;
+  HANDLE interfaceNotify = nullptr;
+  std::vector<ULONG> cachedTargets;
+  long long beaconIntervalMs = kBeaconMinIntervalMs;
+  long long nextBeaconMs = 0;
+  bool wasBeaconing = false;
+
   while (!stop.stop_requested()) {
+    // Reset before inspecting state so any concurrent WSASetEvent(wakeEvent_) re-arms it.
+    WSAResetEvent(wakeEvent);
+
+    WSANETWORKEVENTS events{};
+    if (WSAEnumNetworkEvents(listener, acceptEvent, &events) == SOCKET_ERROR ||
+        (events.lNetworkEvents & FD_CLOSE)) {
+      break;
+    }
+    if (events.lNetworkEvents & FD_ACCEPT) {
+      if (events.iErrorCode[FD_ACCEPT_BIT] != 0) break;
+      AcceptPending(listenSocket_);
+    }
+
     PruneFinishedWorkers();
+    // Run expiry and keep-alive BEFORE computing the next deadline so updated
+    // timestamps never trigger a spurious short wakeup.
+    ExpireRequests();
+    KeepAlive();
+
     bool needBeacon = false;
-    bool connected = false;
+    bool hasPairing = false;
+    bool immediate = false;
+    long long burstUntilMs = 0;
     std::string pcId;
     long long earliestDeadlineMs = 0;  // SteadyMs() timestamp, 0 = none
-    std::uint64_t revision = 0;
     {
       std::lock_guard lock(mutex_);
-      revision = beaconRevision_;
-      const bool hasPairing = !pairingToken_.empty() && NowMs() <= pairingExpiresAt_;
-      connected = active_ != nullptr;
-      // Only broadcast UDP beacons when pairing or at least one paired phone is offline.
-      needBeacon = hasPairing || (!devices_.empty() && (!connected || devices_.size() > 1));
-      pcId = pcId_;
       const long long nowSteady = SteadyMs();
+      if (watch.changed.exchange(false, std::memory_order_acq_rel)) {
+        beaconBurstUntilMs_ = std::max(beaconBurstUntilMs_, nowSteady + kBeaconBurstDurationMs);
+        beaconImmediate_ = true;
+      }
+      hasPairing = !pairingToken_.empty() && NowMs() <= pairingExpiresAt_;
+      const bool connected = active_ != nullptr;
+      // Broadcast only during pairing or while paired and disconnected.
+      needBeacon = hasPairing || (!connected && !devices_.empty());
+      immediate = std::exchange(beaconImmediate_, false);
+      burstUntilMs = beaconBurstUntilMs_;
+      pcId = pcId_;
       const auto trackDeadline = [&](long long deadline) {
         if (earliestDeadlineMs == 0 || deadline < earliestDeadlineMs) {
           earliestDeadlineMs = deadline;
@@ -1393,14 +1542,14 @@ void PhoneService::BeaconLoop(std::stop_token stop) {
         trackDeadline(lastActivity > 0 ? lastActivity + kKeepAliveAfterMs
                                        : nowSteady + kKeepAliveAfterMs);
       }
-      if (needBeacon) {
-        trackDeadline(nowSteady + std::chrono::duration_cast<std::chrono::milliseconds>(
-                                      kBeaconInterval)
-                                      .count());
-      }
     }
 
     if (needBeacon) {
+      if (!wasBeaconing || immediate || hasPairing) {
+        beaconIntervalMs = kBeaconMinIntervalMs;
+        if (!wasBeaconing || immediate) nextBeaconMs = 0;
+      }
+      wasBeaconing = true;
       if (udp == INVALID_SOCKET) {
         udp = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if (udp != INVALID_SOCKET) {
@@ -1410,43 +1559,73 @@ void PhoneService::BeaconLoop(std::stop_token stop) {
         }
       }
       if (!interfaceNotify) {
-        NotifyIpInterfaceChange(AF_INET, onInterfaceChange, &adaptersDirty,
+        watch.dirty.store(true, std::memory_order_release);
+        NotifyIpInterfaceChange(AF_INET, onInterfaceChange, &watch,
                                 FALSE, &interfaceNotify);
       }
-      const long long nowSteady = SteadyMs();
-      if (adaptersDirty.exchange(false, std::memory_order_acq_rel) ||
-          nowSteady - lastAdapterRefreshMs >= 60'000) {
+      if (watch.dirty.exchange(false, std::memory_order_acq_rel)) {
         cachedTargets.clear();
         cachedTargets.push_back(htonl(INADDR_BROADCAST));
         for (const auto& adapter : EnumerateAdapters()) {
           cachedTargets.push_back(adapter.broadcast);
         }
-        lastAdapterRefreshMs = nowSteady;
+      }
+      const long long nowSteady = SteadyMs();
+      if (nowSteady >= nextBeaconMs) {
+        if (udp != INVALID_SOCKET) {
+          const std::string beacon = BuildBeacon(pcId, port_);
+          for (const ULONG target : cachedTargets) {
+            sockaddr_in address{};
+            address.sin_family = AF_INET;
+            address.sin_port = htons(kBeaconPort);
+            address.sin_addr.s_addr = target;
+            sendto(udp, beacon.data(), static_cast<int>(beacon.size()), 0,
+                   reinterpret_cast<sockaddr*>(&address), sizeof(address));
+          }
+        }
+        if (hasPairing || nowSteady < burstUntilMs) {
+          beaconIntervalMs = kBeaconMinIntervalMs;
+        } else if (beaconIntervalMs < 15'000) {
+          beaconIntervalMs = 15'000;
+        } else if (beaconIntervalMs < 30'000) {
+          beaconIntervalMs = 30'000;
+        } else {
+          beaconIntervalMs = kBeaconMaxIntervalMs;
+        }
+        nextBeaconMs = nowSteady + beaconIntervalMs;
+      }
+      if (earliestDeadlineMs == 0 || nextBeaconMs < earliestDeadlineMs) {
+        earliestDeadlineMs = nextBeaconMs;
+      }
+    } else if (wasBeaconing || interfaceNotify || udp != INVALID_SOCKET) {
+      // Tear down UDP socket and IP change notification while idle/connected.
+      if (interfaceNotify) {
+        CancelMibChangeNotify2(interfaceNotify);
+        interfaceNotify = nullptr;
       }
       if (udp != INVALID_SOCKET) {
-        const std::string beacon = BuildBeacon(pcId, port_);
-        for (const ULONG target : cachedTargets) {
-          sockaddr_in address{};
-          address.sin_family = AF_INET;
-          address.sin_port = htons(kBeaconPort);
-          address.sin_addr.s_addr = target;
-          sendto(udp, beacon.data(), static_cast<int>(beacon.size()), 0,
-                 reinterpret_cast<sockaddr*>(&address), sizeof(address));
-        }
+        closesocket(udp);
+        udp = INVALID_SOCKET;
       }
+      cachedTargets.clear();
+      cachedTargets.shrink_to_fit();
+      watch.dirty.store(true, std::memory_order_release);
+      wasBeaconing = false;
+      beaconIntervalMs = kBeaconMinIntervalMs;
+      nextBeaconMs = 0;
     }
 
-    ExpireRequests();
-    KeepAlive();
-
-    std::unique_lock lock(mutex_);
-    const auto woken = [&] { return beaconRevision_ != revision; };
-    if (earliestDeadlineMs == 0) {
-      // Unpaired, no active invite, not connected: sleep indefinitely (0 wakeups).
-      beaconWake_.wait(lock, stop, woken);
-    } else {
-      const long long waitMs = std::max<long long>(250, earliestDeadlineMs - SteadyMs());
-      beaconWake_.wait_for(lock, stop, std::chrono::milliseconds(waitMs), woken);
+    if (stop.stop_requested()) break;
+    DWORD waitMs = WSA_INFINITE;
+    if (earliestDeadlineMs != 0) {
+      const long long remaining = earliestDeadlineMs - SteadyMs();
+      waitMs = remaining <= 0
+                   ? 50
+                   : static_cast<DWORD>(std::min<long long>(remaining, 60'000));
+    }
+    WSAEVENT waitEvents[2] = {acceptEvent, wakeEvent};
+    if (WSAWaitForMultipleEvents(2, waitEvents, FALSE, waitMs, FALSE) == WSA_WAIT_FAILED) {
+      break;
     }
   }
   // Cancel outside mutex_ so any Windows IP notification callback finishes cleanly.
@@ -1528,11 +1707,11 @@ void PhoneService::HandleConnection(std::uintptr_t rawSocket, std::uint32_t addr
         break;
       }
       if (session->state == Session::State::Open) {
-        HandleSessionFrame(session, *frame);
+        if (!HandleSessionFrame(session, *frame)) open = false;
       } else if (!HandlePlainFrame(session, *frame)) {
         open = false;
       } else if (session->state == Session::State::Open) {
-        SetTimeout(socket, session->screenId.empty() ? kSessionIdleTimeoutMs : 5000);
+        SetTimeout(socket, session->screenId.empty() ? kSessionIdleTimeoutMs : kScreenIdleTimeoutMs);
       }
     }
   }
@@ -1558,10 +1737,11 @@ void PhoneService::HandleConnection(std::uintptr_t rawSocket, std::uint32_t addr
       wasActive = true;
       deviceName = session->deviceName;
       unanswered = TakeExpiredLocked(true);  // answers would have come over this connection
+      beaconBurstUntilMs_ = SteadyMs() + kBeaconBurstDurationMs;
+      beaconImmediate_ = true;
     }
-    ++beaconRevision_;
+    if (wakeEvent_) WSASetEvent(wakeEvent_);
   }
-  beaconWake_.notify_all();
   session->Close();
   if (!endedScreen.empty()) screenWake_.notify_all();
   if (!endedScreen.empty() && running_) EmitScreenState(endedScreen, "stopped", "The screen connection was lost. Start a new session to reconnect.");
@@ -1655,11 +1835,12 @@ bool PhoneService::HandlePlainFrame(const std::shared_ptr<Session>& session,
         }
         devices_.push_back(device);
         consumed = true;
-        ++beaconRevision_;
+        beaconBurstUntilMs_ = SteadyMs() + kBeaconBurstDurationMs;
+        beaconImmediate_ = true;
+        if (wakeEvent_) WSASetEvent(wakeEvent_);
       }
     }
     if (!consumed) return reject("expired", "This pairing code has already been used or replaced.");
-    beaconWake_.notify_all();
     if (!SaveState()) {
       {
         // reject() takes mutex_ itself, so release it first.
@@ -1807,9 +1988,8 @@ bool PhoneService::HandlePlainFrame(const std::shared_ptr<Session>& session,
         endedScreen = std::exchange(screenId_, {});
         screenInputs_.clear();
       }
-      ++beaconRevision_;
+      if (wakeEvent_) WSASetEvent(wakeEvent_);
     }
-    beaconWake_.notify_all();
     if (previous && previous != session) previous->Close();
     if (!endedScreen.empty()) screenWake_.notify_all();
     EmitAll(std::move(unanswered));
@@ -1825,43 +2005,43 @@ bool PhoneService::HandlePlainFrame(const std::shared_ptr<Session>& session,
   return reject("bad-state", "Unexpected message.");
 }
 
-void PhoneService::HandleSessionFrame(const std::shared_ptr<Session>& session,
+bool PhoneService::HandleSessionFrame(const std::shared_ptr<Session>& session,
                                       const Bytes& frame) {
   {
     std::lock_guard lock(mutex_);
     if (!session->screenId.empty()) {
       if (!running_ || screen_ != session || screenId_ != session->screenId ||
-          !active_ || screenOwner_.lock() != active_ || active_->deviceId != session->deviceId) return;
+          !active_ || screenOwner_.lock() != active_ || active_->deviceId != session->deviceId) return false;
     } else if (!running_ || active_ != session ||
         std::none_of(devices_.begin(), devices_.end(), [&](const auto& device) {
           return device.id == session->deviceId && device.linkKey == session->linkKey;
-        })) return;
+        })) return false;
   }
   auto plain = session->recvCipher
       ? session->recvCipher.Decrypt(CounterNonce(session->recvCounter++), frame)
       : crypto::AesGcmDecrypt(session->recvKey, CounterNonce(session->recvCounter++), frame);
   if (!plain) {
     session->Close();
-    return;
+    return false;
   }
   auto payload = UnpackPayload(std::move(*plain));
-  if (!payload) return;
+  if (!payload) return true;
   if (!session->screenId.empty()) {
     auto packet = ParseScreenPacket(std::move(*payload));
     if (!packet || packet->sessionId != session->screenId) {
       session->Close();
-      return;
+      return false;
     }
     if (config_.onScreenPacket) config_.onScreenPacket(std::move(*packet));
-    return;
+    return true;
   }
   const auto root = json::Parse(payload->json);
-  if (!root || root->type != json::Value::Type::Object) return;
+  if (!root || root->type != json::Value::Type::Object) return true;
   if (const auto receiver = session->incomingTransfers.load()) receiver->Maintain();
   const auto type = JsonString(*root, "type");
   if (type == "ping") {
     SendToSession(session, Json("pong").Int("time", NowMs()).Build());
-    return;
+    return true;
   }
   if (type == "screen.state") {
     auto packet = ParseScreenPacket(std::move(*payload));
@@ -1872,7 +2052,7 @@ void PhoneService::HandleSessionFrame(const std::shared_ptr<Session>& session,
     }
     if (matches && (packet->state == "stopped" || packet->state == "error")) StopScreen(false);
     if (matches && config_.onScreenPacket) config_.onScreenPacket(std::move(*packet));
-    return;
+    return true;
   }
   if (type == "file.cancel") {
     const auto id = JsonString(*root, "id");
@@ -1891,21 +2071,21 @@ void PhoneService::HandleSessionFrame(const std::shared_ptr<Session>& session,
         SettleRequest(event);
         event.kind = EventKind::Error;
         event.text = "File transfer cancelled on your phone.";
-        Emit(std::move(event));
+        if (running_) Emit(std::move(event));
       }
     }
-    if (id.empty()) {
+    if (id.empty() && running_) {
       Event event;
       event.kind = EventKind::Error;
       event.id = "*";
       event.text = "File transfers cancelled on your phone.";
       Emit(std::move(event));
     }
-    return;
+    return true;
   }
   if (type == "file.begin" || type == "file.chunk" || type == "file.end") {
     auto incoming = session->incomingTransfers.load();
-    if (!incoming) return;
+    if (!incoming) return true;
     transfer::Result result;
     if (type == "file.begin") {
       // Named like the single-frame answers: a storage file after the requested
@@ -1922,7 +2102,7 @@ void PhoneService::HandleSessionFrame(const std::shared_ptr<Session>& session,
     }
     // Chunks still on the way after the first error, which the phone was told
     // about (or told us about), get no answer and no second error.
-    if (result.quiet) return;
+    if (result.quiet) return true;
     if (!result.error.empty() || result.complete) {
       Event event;
       event.id = result.progress.id;
@@ -1944,40 +2124,49 @@ void PhoneService::HandleSessionFrame(const std::shared_ptr<Session>& session,
         SettleRequest(event);
         if (!result.complete) event.kind = EventKind::Error;
       }
-      if (result.complete) MarkFileFromInternet(result.path);
       SendToSession(session, Json("file.received").Str("id", result.progress.id)
           .Str("name", result.progress.name).Bool("ok", result.complete)
           .Str("error", result.error).Build());
       if (!result.complete) SendToSession(session, Json("file.cancel").Str("id", result.progress.id).Build());
-      Emit(std::move(event));
+      if (running_) Emit(std::move(event));
     } else if (result.reportProgress) {
       {
         std::lock_guard lock(mutex_);
-        if (auto pending = pendingFiles_.find(result.progress.reference); pending != pendingFiles_.end()) {
-          pending->second.deadline = SteadyMs() + kRequestTimeoutMs;
-        }
-        // A photo still streaming in is not late.
-        if (result.progress.purpose == "photo") {
+        if (result.progress.purpose == "storage") {
+          if (auto pending = pendingFiles_.find(result.progress.reference); pending != pendingFiles_.end()) {
+            pending->second.deadline = SteadyMs() + kRequestTimeoutMs;
+          } else if (const auto normalized = NormalizeStoragePath(result.progress.reference)) {
+            for (auto& [unused, entry] : pendingFiles_) {
+              if (entry.normalized == *normalized) {
+                entry.deadline = SteadyMs() + kRequestTimeoutMs;
+                break;
+              }
+            }
+          }
+        } else if (result.progress.purpose == "photo") {
+          // A photo still streaming in is not late.
           if (auto photo = pendingPhotos_.find(result.progress.reference); photo != pendingPhotos_.end()) {
             photo->second = SteadyMs() + kRequestTimeoutMs;
           }
         }
       }
-      Event progress;
-      progress.kind = EventKind::TransferProgress;
-      progress.id = result.progress.id;
-      progress.photo.name = result.progress.name;
-      progress.transferredBytes = result.progress.bytes;
-      progress.totalBytes = result.progress.total;
-      Emit(std::move(progress));
+      if (running_) {
+        Event progress;
+        progress.kind = EventKind::TransferProgress;
+        progress.id = result.progress.id;
+        progress.photo.name = result.progress.name;
+        progress.transferredBytes = result.progress.bytes;
+        progress.totalBytes = result.progress.total;
+        Emit(std::move(progress));
+      }
     }
-    return;
+    return true;
   }
   const bool keepRawBinary =
       type == "photo.full" || type == "file.send" || type == "file.data";
   auto parsed = ParseSessionMessage(
       *root, keepRawBinary ? Bytes{} : std::move(payload->binary), NowMs());
-  if (!parsed) return;  // unknown message types are ignored for forward compatibility
+  if (!parsed) return true;  // unknown message types are ignored for forward compatibility
   Event event = std::move(*parsed);
   const std::string reportedName = std::move(event.deviceName);
   event.deviceId = session->deviceId;
@@ -2003,7 +2192,7 @@ void PhoneService::HandleSessionFrame(const std::shared_ptr<Session>& session,
     // that refuses a stream answers every chunk already on the way; the first
     // answer carries the reason and stops the rest of the stream.
     std::lock_guard lock(session->cancellationMutex);
-    if (!session->receipts.Settle(event.id)) return;
+    if (!session->receipts.Settle(event.id)) return true;
     if (!event.ok) {
       if (const auto found = session->cancellations.find(event.id);
           found != session->cancellations.end()) found->second->store(true);
@@ -2040,7 +2229,8 @@ void PhoneService::HandleSessionFrame(const std::shared_ptr<Session>& session,
     // A failed incoming transfer has no photo; its id must not match one.
     if (incomingFile && event.kind == EventKind::Error) event.photo.id.clear();
   }
-  Emit(std::move(event));
+  if (running_) Emit(std::move(event));
+  return true;
 }
 
 void PhoneService::ServeHttp(std::uintptr_t rawSocket, const Bytes& firstBytes,

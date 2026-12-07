@@ -747,10 +747,23 @@ void VerifyUiaRuntimeIdLiveSettingAndCheckBox() {
   assert(accessible->get_accDefaultAction(Child(1), &text) == S_FALSE);
   assert(text == nullptr);
 
+  // MSAA accDoDefaultAction rejects non-actionable non-checkbox controls, and
+  // put_accValue rejects STATE_SYSTEM_READONLY controls.
+  assert(accessible->accDoDefaultAction(Child(1)) == DISP_E_MEMBERNOTFOUND);
+  assert(model.invokeRequests.size() == 1);
+  BSTR readonlyAttempt = SysAllocString(L"overwrite");
+  assert(accessible->put_accValue(Child(1), readonlyAttempt) == E_ACCESSDENIED);
+  SysFreeString(readonlyAttempt);
+  assert(model.valueRequests.empty());
+  // Checkboxes remain invokable through MSAA accDoDefaultAction even without
+  // an explicit defaultAction string.
+  assert(accessible->accDoDefaultAction(Child(2)) == S_OK);
+  assert(model.invokeRequests.size() == 2 && model.invokeRequests.back() == 2);
+
   // A disabled check box cannot be toggled.
   model.items[1].state |= STATE_SYSTEM_UNAVAILABLE;
   assert(toggle->Toggle() == E_ACCESSDENIED);
-  assert(model.invokeRequests.size() == 1);
+  assert(model.invokeRequests.size() == 2);
   toggle->Release();
   checkBox->Release();
 

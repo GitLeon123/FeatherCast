@@ -6,6 +6,7 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace feathercast::timers {
@@ -54,25 +55,36 @@ struct Request {
 };
 
 inline long long Remaining(const Timer& timer, long long now) {
-  return timer.phase == Phase::Running ? std::max(0LL, timer.deadline - now)
-                                      : timer.remaining;
+  const long long maxDuration = std::max(0LL, timer.duration);
+  return timer.phase == Phase::Running
+             ? std::clamp(timer.deadline - now, 0LL, maxDuration)
+             : std::clamp(timer.remaining, 0LL, maxDuration);
 }
 
 inline std::wstring Format(long long milliseconds) {
   const auto seconds = std::max(0LL, milliseconds + 999) / 1000;
-  auto two = [](long long value) { return (value < 10 ? L"0" : L"") + std::to_wstring(value); };
-  return std::to_wstring(seconds / 3600) + L":" + two(seconds / 60 % 60) + L":" + two(seconds % 60);
+  std::wstring out = std::to_wstring(seconds / 3600);
+  out.reserve(out.size() + 6);
+  const auto minutes = seconds / 60 % 60;
+  const auto secs = seconds % 60;
+  out.push_back(L':');
+  out.push_back(static_cast<wchar_t>(L'0' + minutes / 10));
+  out.push_back(static_cast<wchar_t>(L'0' + minutes % 10));
+  out.push_back(L':');
+  out.push_back(static_cast<wchar_t>(L'0' + secs / 10));
+  out.push_back(static_cast<wchar_t>(L'0' + secs % 10));
+  return out;
 }
 
 // Milliseconds per unit word ("s", "sec", "minutes", "hr"), or 0.
-inline long long UnitFactor(const std::wstring& unit) {
-  for (const auto* name : {L"s", L"sec", L"secs", L"second", L"seconds"}) {
+inline long long UnitFactor(std::wstring_view unit) {
+  for (const std::wstring_view name : {L"s", L"sec", L"secs", L"second", L"seconds"}) {
     if (unit == name) return 1000;
   }
-  for (const auto* name : {L"m", L"min", L"mins", L"minute", L"minutes"}) {
+  for (const std::wstring_view name : {L"m", L"min", L"mins", L"minute", L"minutes"}) {
     if (unit == name) return 60000;
   }
-  for (const auto* name : {L"h", L"hr", L"hrs", L"hour", L"hours"}) {
+  for (const std::wstring_view name : {L"h", L"hr", L"hrs", L"hour", L"hours"}) {
     if (unit == name) return 3600000;
   }
   return 0;
@@ -83,8 +95,21 @@ inline long long UnitFactor(const std::wstring& unit) {
 // that is not part of the duration starts the name, so "timer 10m 2 eggs" is
 // a ten-minute timer named "2 eggs".
 // No side effects while typing: only Enter activates the returned request.
-inline std::optional<Request> Parse(const std::wstring& query) {
-  auto lower = [](std::wstring text) {
+inline std::optional<Request> Parse(std::wstring_view query) {
+  std::size_t pos = 0;
+  while (pos < query.size() && std::iswspace(query[pos])) ++pos;
+  const std::size_t firstStart = pos;
+  while (pos < query.size() && !std::iswspace(query[pos])) ++pos;
+  if (pos - firstStart != 5) return std::nullopt;
+  static constexpr wchar_t kTimer[] = L"timer";
+  for (std::size_t i = 0; i < 5; ++i) {
+    if (static_cast<wchar_t>(std::towlower(query[firstStart + i])) != kTimer[i]) {
+      return std::nullopt;
+    }
+  }
+
+  auto lower = [](std::wstring_view slice) {
+    std::wstring text(slice);
     std::transform(text.begin(), text.end(), text.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
     return text;
   };
@@ -93,13 +118,12 @@ inline std::optional<Request> Parse(const std::wstring& query) {
     std::wstring text;
   };
   std::vector<Token> tokens;
-  for (std::size_t pos = 0; pos < query.size();) {
+  while (pos < query.size()) {
     while (pos < query.size() && std::iswspace(query[pos])) ++pos;
     const auto start = pos;
     while (pos < query.size() && !std::iswspace(query[pos])) ++pos;
     if (pos > start) tokens.push_back({start, lower(query.substr(start, pos - start))});
   }
-  if (tokens.empty() || tokens.front().text != L"timer") return std::nullopt;
 
   Request request{Action::Invalid};
   constexpr long long kLimit = std::numeric_limits<long long>::max() / 10000;
@@ -110,35 +134,35 @@ inline std::optional<Request> Parse(const std::wstring& query) {
     return true;
   };
   bool sawDuration = false;
-  std::size_t index = 1;
+  std::size_t index = 0;
   for (; index < tokens.size(); ++index) {
-    const std::wstring& text = tokens[index].text;
+    const std::wstring_view text = tokens[index].text;
     // Split the token into <digits><letters> pairs ("1h30m"). A token of bare
     // digits ("10") takes its unit from the next token, if there is one.
     long long tokenTotal = 0;
     long long bareValue = -1;
     bool valid = true;
-    for (std::size_t pos = 0; valid && pos < text.size();) {
-      if (text[pos] < L'0' || text[pos] > L'9') {
+    for (std::size_t tokenPos = 0; valid && tokenPos < text.size();) {
+      if (text[tokenPos] < L'0' || text[tokenPos] > L'9') {
         valid = false;
         break;
       }
-      const auto numberStart = pos;
+      const auto numberStart = tokenPos;
       long long value = 0;
-      while (pos < text.size() && text[pos] >= L'0' && text[pos] <= L'9') {
-        const int digit = text[pos++] - L'0';
+      while (tokenPos < text.size() && text[tokenPos] >= L'0' && text[tokenPos] <= L'9') {
+        const int digit = text[tokenPos++] - L'0';
         if (value > (std::numeric_limits<long long>::max() - digit) / 10) return request;
         value = value * 10 + digit;
       }
-      const auto unitStart = pos;
-      while (pos < text.size() && std::iswalpha(text[pos])) ++pos;
-      if (unitStart == pos) {
+      const auto unitStart = tokenPos;
+      while (tokenPos < text.size() && std::iswalpha(text[tokenPos])) ++tokenPos;
+      if (unitStart == tokenPos) {
         // Digits without letters are only valid as the whole token.
-        valid = numberStart == 0 && pos == text.size();
+        valid = numberStart == 0 && tokenPos == text.size();
         if (valid) bareValue = value;
         break;
       }
-      const long long factor = UnitFactor(text.substr(unitStart, pos - unitStart));
+      const long long factor = UnitFactor(text.substr(unitStart, tokenPos - unitStart));
       if (!factor || value > (kLimit - tokenTotal) / factor) {
         if (factor) return request;
         valid = false;
@@ -171,7 +195,7 @@ inline std::optional<Request> Parse(const std::wstring& query) {
   }
   if (!sawDuration || total <= 0) return request;
   if (index < tokens.size()) {
-    request.name = query.substr(tokens[index].start);
+    request.name = std::wstring(query.substr(tokens[index].start));
     while (!request.name.empty() && std::iswspace(request.name.back())) request.name.pop_back();
   }
   request.action = Action::Create;
@@ -228,7 +252,9 @@ inline bool Apply(State& state, const Request& request, long long now,
   switch (request.action) {
     case Action::Pause:
       if (found->phase != Phase::Running) return false;
-      found->remaining = Remaining(*found, now); found->phase = Phase::Paused; return true;
+      found->remaining = Remaining(*found, now);
+      found->phase = found->remaining == 0 ? Phase::Finished : Phase::Paused;
+      return true;
     case Action::Resume:
       if (found->phase != Phase::Paused || found->remaining <= 0) return false;
       if (now < 0 || now > kMaxDeadline - found->remaining) return false;

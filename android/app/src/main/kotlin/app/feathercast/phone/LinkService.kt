@@ -18,13 +18,15 @@ import androidx.core.app.ServiceCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
 /** Keeps the PC connection alive in the background with a quiet notification. */
 class LinkService : Service() {
-    private val scope = CoroutineScope(Dispatchers.Main)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var watcher: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -70,8 +72,12 @@ class LinkService : Service() {
         val connectivity = getSystemService(ConnectivityManager::class.java) ?: return
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) = LinkManager.instance.nudge()
+            override fun onLost(network: Network) = LinkManager.instance.nudge()
         }
-        val request = NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).build()
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+            .build()
         try {
             connectivity.registerNetworkCallback(request, callback)
             networkCallback = callback
@@ -81,12 +87,15 @@ class LinkService : Service() {
 
     override fun onDestroy() {
         watcher?.cancel()
+        watcher = null
+        scope.cancel()
         networkCallback?.let {
             try {
                 getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(it)
             } catch (_: Exception) {
             }
         }
+        networkCallback = null
         LinkManager.instance.stop()
         super.onDestroy()
     }

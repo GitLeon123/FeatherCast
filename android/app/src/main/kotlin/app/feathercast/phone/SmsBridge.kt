@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.provider.ContactsContract
 import android.provider.Telephony
 import android.telephony.SmsManager
@@ -30,6 +31,7 @@ object SmsBridge {
         Manifest.permission.READ_CONTACTS,
     )
 
+    private const val MAX_NAME_CACHE = 256
     private val names = ConcurrentHashMap<String, String>()
 
     fun hasPermission(context: Context): Boolean =
@@ -44,15 +46,27 @@ object SmsBridge {
     /** Contact name for a phone number, or "" when unknown. */
     fun contactName(context: Context, address: String): String {
         if (address.isEmpty() || !canReadContacts(context)) return ""
-        return names.getOrPut(address) {
-            try {
-                val uri = Uri.withAppendedPath(ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(address))
-                context.contentResolver.query(uri, arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME), null, null, null)
-                    ?.use { if (it.moveToFirst()) it.getString(0).orEmpty() else "" } ?: ""
-            } catch (_: Exception) {
-                ""
-            }
+        names[address]?.let { return it }
+        val resolved = try {
+            val uri = Uri.withAppendedPath(ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(address))
+            context.contentResolver.query(uri, arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME), null, null, null)
+                ?.use { if (it.moveToFirst()) it.getString(0).orEmpty() else "" } ?: ""
+        } catch (_: Exception) {
+            ""
         }
+        // Only cache resolved names (so newly saved contacts appear) and bound cache size.
+        if (resolved.isNotEmpty()) {
+            if (names.size >= MAX_NAME_CACHE) names.clear()
+            names[address] = resolved
+        }
+        return resolved
+    }
+
+    private fun safeTake(text: String, limit: Int): String {
+        if (text.length <= limit) return text
+        var end = limit
+        if (end > 0 && Character.isHighSurrogate(text[end - 1])) end--
+        return text.substring(0, end)
     }
 
     /** Newest conversations, one entry per thread. */
@@ -76,7 +90,7 @@ object SmsBridge {
                         thread = thread,
                         address = address,
                         name = contactName(context, address),
-                        snippet = cursor.getString(2).orEmpty().take(200),
+                        snippet = safeTake(cursor.getString(2).orEmpty(), 200),
                         time = cursor.getLong(3),
                         unread = false,
                     )
@@ -123,8 +137,12 @@ object SmsBridge {
 
     fun send(context: Context, ref: String, address: String, body: String) {
         val link = LinkManager.instance
-        if (!active || address.isBlank() || body.isEmpty()) {
+        if (!active) {
             link.sendAsync(PhoneMessages.smsSent(ref, false, "Text messages are turned off on the phone."))
+            return
+        }
+        if (address.isBlank() || body.isEmpty()) {
+            link.sendAsync(PhoneMessages.smsSent(ref, false, "Enter a recipient and message."))
             return
         }
         val manager = if (Build.VERSION.SDK_INT >= 31) {
@@ -154,18 +172,25 @@ class SmsSentReceiver : BroadcastReceiver() {
         val ref = intent.getStringExtra(EXTRA_REF) ?: return
         val parts = intent.getIntExtra(EXTRA_PARTS, 1).coerceAtLeast(1)
         val ok = resultCode == Activity.RESULT_OK
-        val progress = pending.merge(ref, Progress(1, ok)) { a, b -> Progress(a.done + b.done, a.ok && b.ok) } ?: return
+        val now = SystemClock.elapsedRealtime()
+        pending.entries.removeIf { now - it.value.createdAt > PENDING_TTL_MS }
+        if (pending.size >= MAX_PENDING && ref !in pending) pending.clear()
+        val progress = pending.merge(ref, Progress(1, ok, now)) { a, b ->
+            Progress(a.done + b.done, a.ok && b.ok, a.createdAt)
+        } ?: return
         if (progress.done < parts || !pending.remove(ref, progress)) return
         LinkManager.instance.sendAsync(
             PhoneMessages.smsSent(ref, progress.ok, if (progress.ok) "" else "The phone could not send the message."),
         )
     }
 
-    private data class Progress(val done: Int, val ok: Boolean)
+    private data class Progress(val done: Int, val ok: Boolean, val createdAt: Long)
 
     companion object {
         private const val EXTRA_REF = "ref"
         private const val EXTRA_PARTS = "parts"
+        private const val PENDING_TTL_MS = 5 * 60 * 1000L
+        private const val MAX_PENDING = 128
         private val pending = ConcurrentHashMap<String, Progress>()
 
         /** One distinct PendingIntent per part (the data Uri), so none replaces another. */
@@ -190,7 +215,7 @@ class SmsReceiver : BroadcastReceiver() {
         val body = messages.joinToString("") { it.messageBody.orEmpty() }
         val time = messages[0].timestampMillis.takeIf { it > 0 } ?: System.currentTimeMillis()
         val pending = goAsync()
-        Thread {
+        LinkManager.instance.runIo {
             try {
                 val app = context.applicationContext
                 LinkManager.instance.send(
@@ -199,6 +224,6 @@ class SmsReceiver : BroadcastReceiver() {
             } finally {
                 pending.finish()
             }
-        }.start()
+        }
     }
 }

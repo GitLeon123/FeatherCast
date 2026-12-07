@@ -32,6 +32,58 @@ using Microsoft::WRL::ComPtr;
 // Status updates are few, but several can arrive between two worker wakeups
 // (for example "streaming" followed by "stopped"); none of them may be lost.
 constexpr std::size_t kMaxQueuedStatuses = 16;
+constexpr std::size_t kMaxPendingPackets = 32;
+constexpr std::size_t kMaxPooledFrames = 3;
+constexpr std::size_t kMaxPooledFrameBytes = 32u * 1024u * 1024u;
+
+// Reusable pool of BGRA frame buffers so 30 fps decoding does not allocate and
+// zero-fill 4-10 MB per frame. Cleared completely when mirroring stops.
+struct FramePool : std::enable_shared_from_this<FramePool> {
+  std::mutex mutex;
+  std::vector<Bytes> freeBuffers;
+  std::atomic<std::uint64_t> nextSerial{0};
+
+  std::shared_ptr<ScreenFrame> Acquire(int width, int height, int generation) {
+    const std::size_t needed = static_cast<std::size_t>(width) * height * 4;
+    Bytes storage;
+    {
+      std::lock_guard lock(mutex);
+      if (!freeBuffers.empty()) {
+        storage = std::move(freeBuffers.back());
+        freeBuffers.pop_back();
+      }
+    }
+    if (storage.capacity() < needed) {
+      storage.clear();
+      storage.reserve(needed);
+    }
+    storage.resize(needed);
+    auto* raw = new ScreenFrame();
+    raw->width = width;
+    raw->height = height;
+    raw->generation = generation;
+    raw->serial = ++nextSerial;
+    raw->bgra = std::move(storage);
+    std::weak_ptr<FramePool> weak = shared_from_this();
+    return std::shared_ptr<ScreenFrame>(raw, [weak](ScreenFrame* frame) {
+      if (auto pool = weak.lock()) {
+        if (!frame->bgra.empty() && frame->bgra.capacity() <= kMaxPooledFrameBytes) {
+          std::lock_guard lock(pool->mutex);
+          if (pool->freeBuffers.size() < kMaxPooledFrames) {
+            pool->freeBuffers.push_back(std::move(frame->bgra));
+          }
+        }
+      }
+      delete frame;
+    });
+  }
+
+  void Clear() {
+    std::lock_guard lock(mutex);
+    freeBuffers.clear();
+    freeBuffers.shrink_to_fit();
+  }
+};
 
 long long SteadyMs() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -198,7 +250,8 @@ class Decoder {
 };
 
 std::shared_ptr<ScreenFrame> VideoFrame(IMFSample* sample, IMFMediaType* type,
-                                       int visibleWidth, int visibleHeight, int generation) {
+                                       int visibleWidth, int visibleHeight, int generation,
+                                       FramePool& pool) {
   UINT32 width = 0, height = 0;
   Check(MFGetAttributeSize(type, MF_MT_FRAME_SIZE, &width, &height));
   if (width > 4096 || height > 4096 || width < static_cast<UINT32>(visibleWidth) ||
@@ -217,9 +270,7 @@ std::shared_ptr<ScreenFrame> VideoFrame(IMFSample* sample, IMFMediaType* type,
     unlock();
     throw std::runtime_error("Invalid decoded video buffer.");
   }
-  auto frame = std::make_shared<ScreenFrame>();
-  frame->width = visibleWidth; frame->height = visibleHeight; frame->generation = generation;
-  frame->bgra.resize(static_cast<std::size_t>(visibleWidth) * visibleHeight * 4);
+  auto frame = pool.Acquire(visibleWidth, visibleHeight, generation);
   UINT32 matrix = MFVideoTransferMatrix_BT709;
   type->GetUINT32(MF_MT_YUV_MATRIX, &matrix);
   const bool bt709 = matrix == MFVideoTransferMatrix_BT709;
@@ -250,12 +301,14 @@ std::shared_ptr<ScreenFrame> VideoFrame(IMFSample* sample, IMFMediaType* type,
     int x = 0;
     for (; x + 4 <= visibleWidth; x += 4) {
       // Load 4 luma bytes [y0 y1 y2 y3] -> 16-bit max(0, y - 16) -> 32-bit c = (y-16)*298.
-      const int y4 = *reinterpret_cast<const int*>(luma + x);
+      int y4 = 0;
+      std::memcpy(&y4, luma + x, sizeof(y4));
       const __m128i y16 = _mm_subs_epu16(_mm_unpacklo_epi8(_mm_cvtsi32_si128(y4), vZero), v16);
       const __m128i c32 = _mm_madd_epi16(_mm_unpacklo_epi16(y16, vZero), v298);
       // Load 2 chroma pairs [u0 v0 u1 v1] -> 16-bit signed [d0 e0 d1 e1] -> duplicate pairs
       // to [d0 e0 d0 e0 d1 e1 d1 e1].
-      const int uv4 = *reinterpret_cast<const int*>(chroma + x);
+      int uv4 = 0;
+      std::memcpy(&uv4, chroma + x, sizeof(uv4));
       const __m128i uv16 = _mm_sub_epi16(_mm_unpacklo_epi8(_mm_cvtsi32_si128(uv4), vZero), v128_16);
       const __m128i de = _mm_unpacklo_epi32(uv16, uv16);
       const __m128i b32 = _mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(c32, _mm_madd_epi16(de, vBd)), v128_32), 8);
@@ -286,14 +339,19 @@ class AudioOutput {
  public:
   ComPtr<IAudioClient> client;
   ComPtr<IAudioRenderClient> render;
+  HANDLE audioEvent = nullptr;
+  bool eventDriven = false;
   UINT32 capacity = 0;
   std::vector<float> samples;
   std::size_t readPos = 0;
-  ~AudioOutput() { if (client) client->Stop(); }
+  ~AudioOutput() { Reset(); }
   bool HasSamples() const noexcept { return samples.size() - readPos >= 2; }
   void Reset() {
     if (client) client->Stop();
-    render.Reset(); client.Reset(); samples.clear(); samples.shrink_to_fit(); readPos = 0; capacity = 0;
+    render.Reset(); client.Reset();
+    if (audioEvent) { CloseHandle(audioEvent); audioEvent = nullptr; }
+    eventDriven = false;
+    samples.clear(); samples.shrink_to_fit(); readPos = 0; capacity = 0;
   }
   void Configure() {
     Reset();
@@ -306,9 +364,19 @@ class AudioOutput {
     format.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
     format.nChannels = 2; format.nSamplesPerSec = 48000; format.wBitsPerSample = 32;
     format.nBlockAlign = 8; format.nAvgBytesPerSec = 384000;
-    Check(client->Initialize(AUDCLNT_SHAREMODE_SHARED,
-        AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-        0, 0, &format, nullptr));
+    const DWORD baseFlags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    audioEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (audioEvent &&
+        SUCCEEDED(client->Initialize(AUDCLNT_SHAREMODE_SHARED,
+            baseFlags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0, &format, nullptr)) &&
+        SUCCEEDED(client->SetEventHandle(audioEvent))) {
+      eventDriven = true;
+    } else {
+      if (audioEvent) { CloseHandle(audioEvent); audioEvent = nullptr; }
+      client.Reset();
+      Check(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.GetAddressOf())));
+      Check(client->Initialize(AUDCLNT_SHAREMODE_SHARED, baseFlags, 0, 0, &format, nullptr));
+    }
     Check(client->GetBufferSize(&capacity));
     Check(client->GetService(IID_PPV_ARGS(&render)));
     Check(client->Start());
@@ -364,23 +432,39 @@ struct ScreenPlayback::Impl {
   ScreenPlaybackCallbacks callbacks;
   std::mutex mutex;
   std::condition_variable_any wake;
+  HANDLE wakeEvent = nullptr;
   ScreenPacketBuffer packets;
   KeyframeThrottle keyframes;
   std::deque<ScreenPacket> statuses;
+  std::deque<ScreenPacket> pendingPackets;
   std::string sessionId;
+  bool armPending = false;
   bool reset = false;
   bool workerExited = false;
   std::atomic<float> gain{1.0f};
+  std::shared_ptr<FramePool> framePool = std::make_shared<FramePool>();
   std::jthread worker;
 
-  explicit Impl(ScreenPlaybackCallbacks cb) : callbacks(std::move(cb)) {}
-  ~Impl() { StopWorker(); }
+  explicit Impl(ScreenPlaybackCallbacks cb)
+      : callbacks(std::move(cb)),
+        wakeEvent(CreateEventW(nullptr, FALSE, FALSE, nullptr)) {}
+  ~Impl() {
+    StopWorker();
+    if (wakeEvent) CloseHandle(wakeEvent);
+  }
+
+  void SignalWake() {
+    if (wakeEvent) SetEvent(wakeEvent);
+    wake.notify_all();
+  }
 
   void StopWorker() {
     std::jthread old;
     {
       std::lock_guard lock(mutex);
       sessionId.clear();
+      armPending = false;
+      pendingPackets.clear();
       packets.Clear();
       statuses.clear();
       reset = true;
@@ -389,9 +473,10 @@ struct ScreenPlayback::Impl {
     }
     if (old.joinable()) {
       old.request_stop();
-      wake.notify_all();
+      SignalWake();
       old.join();
     }
+    framePool->Clear();
   }
 
   void Report(const std::string& id, std::string detail, bool fatal) {
@@ -417,14 +502,37 @@ struct ScreenPlayback::Impl {
       {
         std::unique_lock lock(mutex);
         const auto ready = [&] { return reset || !statuses.empty() || packets.Size() > 0; };
-        if (output.client && output.HasSamples()) {
-          wake.wait_for(lock, stop, std::chrono::milliseconds(8), ready);
-        } else {
-          wake.wait(lock, stop, ready);
+        while (!stop.stop_requested() && !ready()) {
+          if (wakeEvent) {
+            const bool pumpEvent = output.client && output.HasSamples() && output.eventDriven && output.audioEvent;
+            const bool pumpPoll = output.client && output.HasSamples() && !pumpEvent;
+            HANDLE handles[2] = {wakeEvent, output.audioEvent};
+            lock.unlock();
+            DWORD waited = WAIT_TIMEOUT;
+            if (pumpEvent) {
+              // Event-driven wakeup on WASAPI buffer completion, with a 100 ms safety cap.
+              waited = WaitForMultipleObjects(2, handles, FALSE, 100);
+            } else if (pumpPoll) {
+              waited = WaitForSingleObject(wakeEvent, 8);
+            } else {
+              waited = WaitForSingleObject(wakeEvent, INFINITE);
+            }
+            lock.lock();
+            if ((pumpEvent && (waited == WAIT_OBJECT_0 + 1 || waited == WAIT_TIMEOUT)) ||
+                (pumpPoll && waited == WAIT_TIMEOUT)) {
+              break;  // pump WASAPI audio buffer
+            }
+          } else if (output.client && output.HasSamples()) {
+            wake.wait_for(lock, stop, std::chrono::milliseconds(8), ready);
+            break;
+          } else {
+            wake.wait(lock, stop, ready);
+          }
         }
         if (stop.stop_requested()) break;
         if (reset) {
           video.Reset(); audio.Reset(); output.Reset();
+          framePool->Clear();
           generation = 0; audioGeneration = 0; videoFailed = false; audioFailed = false;
           firstVideo = true; videoConfig.clear(); decoderSession = sessionId; reset = false;
           if (decoderSession.empty() && statuses.empty() && packets.Size() == 0) {
@@ -440,6 +548,7 @@ struct ScreenPlayback::Impl {
         if (callbacks.status) callbacks.status(state);
         if (state.state == "stopped" || state.state == "error") {
           output.Reset(); video.Reset(); audio.Reset();
+          framePool->Clear();
           videoFailed = true; audioFailed = true;
           ended = true;
         }
@@ -468,7 +577,7 @@ struct ScreenPlayback::Impl {
                   firstVideo = false;
                 }
                 video.Feed(*packet, [&](IMFSample* sample, IMFMediaType* type) {
-                  auto frame = VideoFrame(sample, type, width, height, generation);
+                  auto frame = VideoFrame(sample, type, width, height, generation, *framePool);
                   frame->sessionId = decoderSession;
                   if (callbacks.frame) callbacks.frame(std::move(frame));
                 });
@@ -502,6 +611,7 @@ struct ScreenPlayback::Impl {
       }
     }
     output.Reset(); video.Reset(); audio.Reset();
+    framePool->Clear();
     if (SUCCEEDED(mf)) MFShutdown();
     if (SUCCEEDED(com)) CoUninitialize();
   }
@@ -510,6 +620,13 @@ struct ScreenPlayback::Impl {
 ScreenPlayback::ScreenPlayback(ScreenPlaybackCallbacks callbacks) : impl_(std::make_unique<Impl>(std::move(callbacks))) {}
 ScreenPlayback::~ScreenPlayback() = default;
 
+void ScreenPlayback::ArmPending() {
+  std::lock_guard lock(impl_->mutex);
+  impl_->sessionId.clear();
+  impl_->armPending = true;
+  impl_->pendingPackets.clear();
+}
+
 void ScreenPlayback::Begin(std::string sessionId) {
   if (sessionId.empty()) {
     impl_->StopWorker();
@@ -517,13 +634,30 @@ void ScreenPlayback::Begin(std::string sessionId) {
   }
   std::jthread finishedWorker;
   bool needSpawn = false;
+  std::vector<ScreenInput> recoveries;
   {
     std::lock_guard lock(impl_->mutex);
     impl_->sessionId = std::move(sessionId);
+    impl_->armPending = false;
     impl_->packets.Clear();
     impl_->statuses.clear();
     impl_->keyframes.Reset();
     impl_->reset = true;
+    std::deque<ScreenPacket> replayed;
+    replayed.swap(impl_->pendingPackets);
+    for (auto& packet : replayed) {
+      if (packet.sessionId != impl_->sessionId) continue;
+      if (packet.kind == ScreenPacketKind::State) {
+        if (packet.state == "stopped" || packet.state == "error") impl_->packets.Clear();
+        if (impl_->statuses.size() >= kMaxQueuedStatuses) impl_->statuses.pop_front();
+        impl_->statuses.push_back(std::move(packet));
+      } else {
+        ScreenInput recovery{packet.sessionId, packet.generation, "keyframe"};
+        if (!impl_->packets.Push(std::move(packet)) && impl_->keyframes.Allow(SteadyMs())) {
+          recoveries.push_back(std::move(recovery));
+        }
+      }
+    }
     if (!impl_->worker.joinable() || impl_->workerExited) {
       finishedWorker = std::move(impl_->worker);
       impl_->workerExited = false;
@@ -538,7 +672,10 @@ void ScreenPlayback::Begin(std::string sessionId) {
       impl_->worker = std::jthread([impl = impl_.get()](std::stop_token stop) { impl->Run(stop); });
     }
   }
-  impl_->wake.notify_all();
+  impl_->SignalWake();
+  for (auto& recovery : recoveries) {
+    if (impl_->callbacks.input) impl_->callbacks.input(std::move(recovery));
+  }
 }
 
 void ScreenPlayback::End() { impl_->StopWorker(); }
@@ -547,6 +684,11 @@ void ScreenPlayback::OnPacket(ScreenPacket packet) {
   ScreenInput recovery;
   {
     std::lock_guard lock(impl_->mutex);
+    if (impl_->armPending && impl_->sessionId.empty()) {
+      if (impl_->pendingPackets.size() >= kMaxPendingPackets) impl_->pendingPackets.pop_front();
+      impl_->pendingPackets.push_back(std::move(packet));
+      return;
+    }
     if (packet.sessionId != impl_->sessionId || impl_->sessionId.empty()) return;
     if (packet.kind == ScreenPacketKind::State) {
       if (packet.state == "stopped" || packet.state == "error") impl_->packets.Clear();
@@ -558,7 +700,7 @@ void ScreenPlayback::OnPacket(ScreenPacket packet) {
       if (impl_->packets.Push(std::move(packet)) || !impl_->keyframes.Allow(SteadyMs())) recovery.sessionId.clear();
     }
   }
-  impl_->wake.notify_all();
+  impl_->SignalWake();
   if (!recovery.sessionId.empty() && impl_->callbacks.input) impl_->callbacks.input(std::move(recovery));
 }
 

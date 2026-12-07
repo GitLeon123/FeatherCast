@@ -39,6 +39,16 @@ constexpr bool HasEffect(UiEffects effects, UiEffect effect) {
   return (effects & Effect(effect)) != 0;
 }
 
+struct QuerySnapshot {
+  std::wstring query;
+  std::size_t caret = 0;
+  std::optional<std::size_t> selectionAnchor;
+};
+
+// Consecutive typing, or consecutive deleting, at one spot is a single undo
+// step; any other edit always starts a new one.
+enum class QueryEditKind { Other, Typing, Deleting };
+
 struct NavigationState {
   app::View view = app::View::Search;
   bool actionMode = false;
@@ -49,17 +59,11 @@ struct NavigationState {
   int selected = 0;
   int scroll = 0;
   std::wstring selectedKey;
+  std::vector<QuerySnapshot> queryUndo;
+  std::vector<QuerySnapshot> queryRedo;
+  QueryEditKind lastEdit = QueryEditKind::Other;
+  std::size_t lastEditCaret = 0;
 };
-
-struct QuerySnapshot {
-  std::wstring query;
-  std::size_t caret = 0;
-  std::optional<std::size_t> selectionAnchor;
-};
-
-// Consecutive typing, or consecutive deleting, at one spot is a single undo
-// step; any other edit always starts a new one.
-enum class QueryEditKind { Other, Typing, Deleting };
 
 struct OverlayState {
   app::View view = app::View::Search;
@@ -719,7 +723,12 @@ class OverlayController {
     state.navigationStack.push_back(
         {state.view, state.actionMode, state.browseView, state.query,
          state.caret, state.selectionAnchor, state.selected, state.scroll,
-         std::move(selectedKey)});
+         std::move(selectedKey), std::move(state.queryUndo),
+         std::move(state.queryRedo), state.lastEdit, state.lastEditCaret});
+    state.queryUndo.clear();
+    state.queryRedo.clear();
+    state.lastEdit = QueryEditKind::Other;
+    state.lastEditCaret = 0;
   }
 
   static UiEffects EnterAction(OverlayState& state,
@@ -766,6 +775,10 @@ class OverlayController {
       }
       state.selected = restored.selected;
       state.scroll = restored.scroll;
+      state.queryUndo = std::move(restored.queryUndo);
+      state.queryRedo = std::move(restored.queryRedo);
+      state.lastEdit = restored.lastEdit;
+      state.lastEditCaret = restored.lastEditCaret;
       state.pendingNavigationRestore = std::move(restored);
     }
     return UiEffect::RequestSearch | UiEffect::Invalidate;
@@ -796,6 +809,10 @@ class OverlayController {
     state.scroll = 0;
     state.selectionRestorationAllowed = false;
     state.status.reset();
+    state.queryUndo.clear();
+    state.queryRedo.clear();
+    state.lastEdit = QueryEditKind::Other;
+    state.lastEditCaret = 0;
   }
 };
 
@@ -851,8 +868,8 @@ class SettingsController {
     if (itemCount <= 0) {
       state.focusIndex = 0;
     } else {
-      state.focusIndex =
-          (state.focusIndex + delta + itemCount) % itemCount;
+      const int offset = (state.focusIndex + delta) % itemCount;
+      state.focusIndex = offset < 0 ? offset + itemCount : offset;
     }
     return Effect(UiEffect::Invalidate);
   }

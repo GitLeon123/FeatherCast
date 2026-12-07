@@ -36,14 +36,18 @@ struct HttpsUrlParts {
 };
 
 std::optional<HttpsUrlParts> ParseHttpsUrl(const std::wstring& url) {
+  if (url.empty() ||
+      url.size() > static_cast<std::size_t>((std::numeric_limits<DWORD>::max)())) {
+    return std::nullopt;
+  }
   URL_COMPONENTS components{};
   components.dwStructSize = sizeof(components);
   components.dwSchemeLength = static_cast<DWORD>(-1);
   components.dwHostNameLength = static_cast<DWORD>(-1);
   components.dwUrlPathLength = static_cast<DWORD>(-1);
   components.dwExtraInfoLength = static_cast<DWORD>(-1);
-  std::wstring mutableUrl = url;
-  if (!WinHttpCrackUrl(mutableUrl.c_str(), 0, 0, &components) ||
+  if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0,
+                       &components) ||
       components.nScheme != INTERNET_SCHEME_HTTPS ||
       !components.lpszHostName || components.dwHostNameLength == 0) {
     return std::nullopt;
@@ -126,10 +130,13 @@ struct Timeouts {
 // freed memory.
 class AsyncHttpsRequest {
  public:
-  static constexpr DWORD kReadChunk = 64 * 1024;
+  static constexpr DWORD kSmallReadChunk = 16 * 1024;
+  static constexpr DWORD kDownloadReadChunk = 64 * 1024;
 
   AsyncHttpsRequest(const std::wstring& host, INTERNET_PORT port,
-                    const std::wstring& path, Timeouts timeouts) {
+                    const std::wstring& path, Timeouts timeouts,
+                    DWORD readChunk = kSmallReadChunk)
+      : readChunk_(readChunk > 0 ? readChunk : kSmallReadChunk) {
     session_ = WinHttpOpen(L"FeatherCast/1.0",
                            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS,
@@ -143,7 +150,8 @@ class AsyncHttpsRequest {
         connect_, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER,
         WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
     if (!request) return;
-    auto context = std::make_unique<CallbackContext>(CallbackContext{state_});
+    auto state = std::make_shared<State>();
+    auto context = std::make_unique<CallbackContext>(CallbackContext{state});
     DWORD_PTR contextValue = reinterpret_cast<DWORD_PTR>(context.get());
     if (!WinHttpSetOption(request, WINHTTP_OPTION_CONTEXT_VALUE, &contextValue,
                           sizeof(contextValue)) ||
@@ -158,6 +166,7 @@ class AsyncHttpsRequest {
     }
     // From here on the HANDLE_CLOSING callback owns and deletes the context.
     context.release();
+    state_ = std::move(state);
     contextValue_ = contextValue;
     request_ = request;
   }
@@ -198,13 +207,18 @@ class AsyncHttpsRequest {
     });
   }
 
-  // Reads up to `wanted` bytes (at most kReadChunk). The view stays valid
+  // Reads up to `wanted` bytes (at most readChunk_). The view stays valid
   // until the next call on this request.
   std::optional<std::string_view> Read(DWORD wanted,
                                        std::stop_token stopToken) {
-    if (!request_) return std::nullopt;
+    if (!request_ || !state_) return std::nullopt;
+    // Sized lazily on first read and never reallocated afterward: a canceled
+    // read may still write into it until the handle has closed.
+    if (state_->buffer.empty()) {
+      state_->buffer.resize(readChunk_);
+    }
     char* data = state_->buffer.data();
-    const DWORD size = std::min(wanted, kReadChunk);
+    const DWORD size = (std::min)(wanted, readChunk_);
     const auto read = Run(stopToken, [&] {
       return WinHttpReadData(request_, data, size, nullptr) != FALSE;
     });
@@ -220,9 +234,9 @@ class AsyncHttpsRequest {
     bool succeeded = false;
     DWORD value = 0;
     bool closed = false;
-    // Sized once and never reallocated: a canceled read may still write into
-    // it until the handle has closed.
-    std::vector<char> buffer = std::vector<char>(kReadChunk);
+    // Allocated once on first Read and never reallocated: a canceled read may
+    // still write into it until the handle has closed.
+    std::vector<char> buffer;
   };
 
   struct CallbackContext {
@@ -309,11 +323,12 @@ class AsyncHttpsRequest {
                         [&] { return state_->closed; });
   }
 
-  std::shared_ptr<State> state_ = std::make_shared<State>();
+  std::shared_ptr<State> state_;
   HINTERNET session_ = nullptr;
   HINTERNET connect_ = nullptr;
   HINTERNET request_ = nullptr;
   DWORD_PTR contextValue_ = 0;
+  DWORD readChunk_ = kSmallReadChunk;
 };
 
 // Reads a complete response body. Any failure, a body larger than maxBytes,
@@ -328,15 +343,19 @@ std::optional<std::string> ReadBody(AsyncHttpsRequest& request,
   const auto declaredLength = DeclaredContentLength(request.Handle());
   if (declaredLength && *declaredLength > maxBytes) return std::nullopt;
   std::string body;
+  if (declaredLength && *declaredLength > 0) {
+    body.reserve(static_cast<std::size_t>(*declaredLength));
+  }
   for (;;) {
     // A failing query is a broken connection, not the end of the body.
     const auto available = request.QueryDataAvailable(stopToken);
     if (!available) return std::nullopt;
     if (*available == 0) break;
-    if (body.size() + *available > maxBytes) return std::nullopt;
+    if (*available > maxBytes - body.size()) return std::nullopt;
     const auto chunk = request.Read(*available, stopToken);
     if (!chunk) return std::nullopt;
     if (chunk->empty()) break;
+    if (chunk->size() > maxBytes - body.size()) return std::nullopt;
     body.append(chunk->data(), chunk->size());
   }
   if (declaredLength && body.size() != *declaredLength) return std::nullopt;
@@ -387,7 +406,8 @@ bool HttpsDownloadToFile(const std::wstring& url,
   std::filesystem::create_directories(destination.parent_path(), ec);
   const auto temp = TemporaryDownloadPath(destination);
   AsyncHttpsRequest request(parts->host, parts->port, parts->path,
-                            kDownloadTimeouts);
+                            kDownloadTimeouts,
+                            AsyncHttpsRequest::kDownloadReadChunk);
   if (!request.IsOpen()) return false;
   if (!request.Send(stopToken) || !IsSuccessful(request.Handle())) {
     return false;
@@ -420,7 +440,7 @@ bool HttpsDownloadToFile(const std::wstring& url,
     if (!chunk) return false;
     if (chunk->empty()) break;
     const auto read = static_cast<DWORD>(chunk->size());
-    if (total + read > maxBytes) return false;
+    if (read > maxBytes - total) return false;
     DWORD written = 0;
     if (!WriteFile(file, chunk->data(), read, &written, nullptr) ||
         written != read) {

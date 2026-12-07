@@ -170,41 +170,43 @@ ResultIcon ActionIcon(app::ActionKind kind) noexcept {
 }  // namespace
 
 ResultIcon ResolveResultIcon(const app::DisplayItem& item) noexcept {
-  if (item.isSectionExpander) return ResultIcon::Actions;
-  if (item.timerRequest) return ResultIcon::Clock;
-  if (!item.settingId.empty()) return ResultIcon::Gear;
-  if (item.isCapability) return CapabilityIcon(item.capability.stableId);
-  if (item.isCommand) return CommandIcon(item.command);
-  if (item.isAction) return ActionIcon(item.action);
-  if (item.isCalculator) return ResultIcon::Calculator;
-  if (item.isConversion) return ResultIcon::Convert;
-  if (item.isWebSearch) return ResultIcon::WebSearch;
-  if (item.isExtension) return ResultIcon::Puzzle;
-  if (item.isSnippet) return ResultIcon::Document;
-  if (item.isClipboard) return ResultIcon::Clipboard;
-  if (item.isPhone) {
+  if (item.IsSectionExpander()) return ResultIcon::Actions;
+  if (item.HasTimer()) return ResultIcon::Clock;
+  if (item.HasSetting()) return ResultIcon::Gear;
+  if (const auto* cap = item.TryCapability()) {
+    return CapabilityIcon(cap->stableId);
+  }
+  if (const auto* cmd = item.TryCommand()) return CommandIcon(cmd->command);
+  if (const auto* act = item.TryAction()) return ActionIcon(act->action);
+  if (item.IsCalculator()) return ResultIcon::Calculator;
+  if (item.IsConversion()) return ResultIcon::Convert;
+  if (item.IsWebSearch()) return ResultIcon::WebSearch;
+  if (item.IsExtension()) return ResultIcon::Puzzle;
+  if (item.IsSnippet()) return ResultIcon::Document;
+  if (item.IsClipboard()) return ResultIcon::Clipboard;
+  if (const auto* phone = item.TryPhone()) {
     using app::PhoneItemKind;
-    switch (item.phone.kind) {
+    switch (phone->kind) {
       case PhoneItemKind::Clip: return ResultIcon::Clipboard;
       case PhoneItemKind::Media:
-        if (item.phone.id == L"next") return ResultIcon::NextTrack;
-        if (item.phone.id == L"prev") return ResultIcon::PreviousTrack;
-        if (item.phone.id == L"vol-up") return ResultIcon::SpeakerPlus;
-        if (item.phone.id == L"vol-down") return ResultIcon::SpeakerMinus;
+        if (phone->id == L"next") return ResultIcon::NextTrack;
+        if (phone->id == L"prev") return ResultIcon::PreviousTrack;
+        if (phone->id == L"vol-up") return ResultIcon::SpeakerPlus;
+        if (phone->id == L"vol-down") return ResultIcon::SpeakerMinus;
         return ResultIcon::PlayPause;
       case PhoneItemKind::File:
-        return item.phone.directory ? ResultIcon::Folder : ResultIcon::File;
+        return phone->directory ? ResultIcon::Folder : ResultIcon::File;
       case PhoneItemKind::SmsMessage: return ResultIcon::Document;
       case PhoneItemKind::Compose: return ResultIcon::Edit;
       case PhoneItemKind::Call:
-        return item.phone.id == L"reject" ? ResultIcon::Close : ResultIcon::SpeakerOff;
+        return phone->id == L"reject" ? ResultIcon::Close : ResultIcon::SpeakerOff;
       default: return ResultIcon::Phone;
     }
   }
-  if (item.isRunCommand) return ResultIcon::Terminal;
-  if (item.isSymbol) return ResultIcon::Symbols;
-  if (item.utility) {
-    switch (item.utility->kind) {
+  if (item.IsRunCommand()) return ResultIcon::Terminal;
+  if (item.IsSymbol()) return ResultIcon::Symbols;
+  if (const auto* utility = item.TryUtility()) {
+    switch (utility->kind) {
       case app::UtilityKind::LocalTime: return ResultIcon::Clock;
       case app::UtilityKind::LocalDate: return ResultIcon::Calendar;
       case app::UtilityKind::IsoWeek: return ResultIcon::CalendarWeek;
@@ -213,16 +215,17 @@ ResultIcon ResolveResultIcon(const app::DisplayItem& item) noexcept {
       case app::UtilityKind::Color: return ResultIcon::Palette;
     }
   }
-  if (item.isWindow) return ResultIcon::Windows;
-  if (item.app.isGame) return ResultIcon::Gamepad;
-  if (item.app.source == L"quicklink") return ResultIcon::Link;
-  if (item.app.source == L"script") return ResultIcon::Terminal;
-  if (item.app.source == L"workspace") return ResultIcon::WindowLayout;
-  if (item.app.source == L"file") {
-    return item.app.fileIsDirectory ? ResultIcon::Folder : ResultIcon::File;
+  if (item.IsWindow()) return ResultIcon::Windows;
+  const auto& app = item.App();
+  if (app.isGame) return ResultIcon::Gamepad;
+  if (app.source == L"quicklink") return ResultIcon::Link;
+  if (app.source == L"script") return ResultIcon::Terminal;
+  if (app.source == L"workspace") return ResultIcon::WindowLayout;
+  if (app.source == L"file") {
+    return app.fileIsDirectory ? ResultIcon::Folder : ResultIcon::File;
   }
-  if (item.app.source == L"system-folder") return ResultIcon::Folder;
-  if (item.app.source == L"windows-settings") return ResultIcon::Gear;
+  if (app.source == L"system-folder") return ResultIcon::Folder;
+  if (app.source == L"windows-settings") return ResultIcon::Gear;
   return ResultIcon::App;
 }
 

@@ -3,6 +3,7 @@
 #include "app_types.hpp"
 
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -62,9 +63,10 @@ struct CatalogContext {
   bool customAccent = false;
 };
 
-const std::vector<SettingDescriptor>& Catalog();
-const std::vector<CategoryDescriptor>& Categories();
+const std::span<const SettingDescriptor>& Catalog();
+const std::span<const CategoryDescriptor>& Categories();
 std::vector<const SettingDescriptor*> Search(const std::wstring& query);
+void FreeSettingsCatalogMemory();
 const SettingDescriptor* Find(app::HitType hit);
 const CategoryDescriptor* FindCategory(app::SettingsCategory category);
 const CategoryDescriptor* FindCategory(app::HitType hit);

@@ -3,12 +3,17 @@
 #include "persistence_service.hpp"
 #include "search_coordinator.hpp"
 #include "test_framework.hpp"
+#include "timer_service.hpp"
+#include "timers.hpp"
 #include "ui_event_queue.hpp"
 
 #include <windows.h>
 
 #include <chrono>
+#include <condition_variable>
 #include <filesystem>
+#include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <variant>
@@ -123,6 +128,50 @@ int main() {
   persistence.Stop(true);
   events.Close();
   assert(!events.Push(9));
+
+  {
+    // TimerService creates its OS threadpool timer lazily on first non-null
+    // deadline and catches exceptions thrown by the sink safely.
+    std::mutex timerMutex;
+    std::condition_variable timerCv;
+    bool threwOnFirst = false;
+    std::uint64_t secondDue = 0;
+    feathercast::timers::TimerService timers([&](feathercast::timers::Due due) {
+      if (due.generation == 2) {
+        {
+          std::lock_guard lock(timerMutex);
+          threwOnFirst = true;
+        }
+        timerCv.notify_all();
+        throw std::runtime_error("timer sink failure");
+      }
+      {
+        std::lock_guard lock(timerMutex);
+        secondDue = due.generation;
+      }
+      timerCv.notify_all();
+    });
+    assert(timers.Start());
+    assert(!timers.HasTimerObject());
+    assert(timers.Schedule(std::nullopt, 1));
+    assert(!timers.HasTimerObject());
+    assert(timers.Schedule(feathercast::timers::Now() + 20, 2));
+    assert(timers.HasTimerObject());
+    {
+      std::unique_lock lock(timerMutex);
+      assert(timerCv.wait_for(lock, std::chrono::seconds(3),
+                              [&] { return threwOnFirst; }));
+    }
+    assert(timers.Schedule(feathercast::timers::Now() + 20, 3));
+    {
+      std::unique_lock lock(timerMutex);
+      assert(timerCv.wait_for(lock, std::chrono::seconds(3),
+                              [&] { return secondDue == 3; }));
+    }
+    timers.Stop();
+    assert(!timers.HasTimerObject());
+  }
+
   DestroyWindow(window);
   UnregisterClassW(className, instance);
   std::filesystem::remove_all(root, ec);

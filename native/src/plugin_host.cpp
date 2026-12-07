@@ -157,7 +157,7 @@ class LineReader {
         return true;
       }
       scanned_ = buffer_.size();
-      char chunk[4096];
+      char chunk[16384];
       DWORD read = 0;
       if (!ReadFile(input_, chunk, static_cast<DWORD>(sizeof(chunk)), &read, nullptr) || read == 0) {
         if (buffer_.empty()) return false;

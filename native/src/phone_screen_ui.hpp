@@ -10,6 +10,7 @@ struct ScreenCallbacks {
   std::function<std::string(bool)> start;
   std::function<void()> stop;
   std::function<bool(phone::ScreenInput)> input;
+  std::function<void()> onClosed{};
 };
 class PhoneScreenWindow {
  public:

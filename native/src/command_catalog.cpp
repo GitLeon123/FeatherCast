@@ -2,6 +2,8 @@
 #include "discovery.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cstdint>
 #include <cwctype>
 #include <iterator>
 #include <set>
@@ -11,18 +13,47 @@
 namespace feathercast::commands {
 namespace {
 
-app::DisplayItem CommandItem(const CommandDescriptor& descriptor,
+struct RawCommand {
+  const wchar_t* stableId;
+  app::CommandKind kind;
+  const wchar_t* label;
+  const wchar_t* detail;
+  const wchar_t* keywords;  // '|'-separated
+  const wchar_t* confirmTitle = nullptr;
+  const wchar_t* confirmMessage = nullptr;
+  const wchar_t* confirmAction = nullptr;
+};
+
+std::vector<std::wstring> SplitCommandKeywords(std::wstring_view text) {
+  std::vector<std::wstring> out;
+  std::size_t start = 0;
+  while (start < text.size()) {
+    const std::size_t end = text.find(L'|', start);
+    if (end == std::wstring_view::npos) {
+      if (start < text.size()) out.emplace_back(text.substr(start));
+      break;
+    }
+    if (end > start) out.emplace_back(text.substr(start, end - start));
+    start = end + 1;
+  }
+  return out;
+}
+
+const RawCommand* FindRaw(app::CommandKind kind);
+const RawCommand* FindRaw(std::wstring_view stableId);
+
+app::DisplayItem CommandItem(const RawCommand& raw,
                              const std::wstring* alias = nullptr) {
   app::DisplayItem item;
-  item.isCommand = true;
-  item.command = descriptor.kind;
-  item.commandStableId = descriptor.stableId;
-  item.commandName = descriptor.label;
-  item.commandDetail = descriptor.detail;
-  item.commandKeywords = descriptor.keywords;
+  auto& cmd = item.MutableCommand();
+  cmd.command = raw.kind;
+  cmd.stableId = raw.stableId;
+  cmd.name = raw.label;
+  item.commandDetail = raw.detail;
+  cmd.keywords = SplitCommandKeywords(raw.keywords);
   if (alias) {
     const auto validation = core::ValidateAlias(*alias);
-    if (validation.valid) item.commandKeywords.push_back(validation.value);
+    if (validation.valid) cmd.keywords.push_back(validation.value);
   }
   return item;
 }
@@ -31,16 +62,17 @@ app::DisplayItem ActionItem(app::ActionKind kind, std::wstring label,
                             std::wstring detail,
                             const app::DisplayItem& target) {
   app::DisplayItem item;
-  item.isAction = true;
-  item.action = kind;
-  item.commandKeywords = {label, detail};
-  item.commandName = std::move(label);
+  auto& act = item.MutableAction();
+  act.action = kind;
+  act.keywords = {label, detail};
+  act.name = std::move(label);
   item.commandDetail = std::move(detail);
-  if (target.isAction) {
-    item.actionTarget = target.actionTarget;
+  if (const auto* existing = target.TryAction()) {
+    act.target = existing->target;
+  } else if (const auto* win = target.TryWindow()) {
+    act.target = app::ActionTarget{*win};
   } else {
-    item.actionTarget = target.isWindow ? app::ActionTarget{target.window}
-                                        : app::ActionTarget{target.app};
+    act.target = app::ActionTarget{target.App()};
   }
   return item;
 }
@@ -48,12 +80,12 @@ app::DisplayItem ActionItem(app::ActionKind kind, std::wstring label,
 app::DisplayItem TextActionItem(app::ActionKind kind, std::wstring label,
                                 std::wstring detail, std::wstring value) {
   app::DisplayItem item;
-  item.isAction = true;
-  item.action = kind;
-  item.commandKeywords = {label, detail};
-  item.commandName = std::move(label);
+  auto& act = item.MutableAction();
+  act.action = kind;
+  act.keywords = {label, detail};
+  act.name = std::move(label);
   item.commandDetail = std::move(detail);
-  item.actionTarget = app::TextActionPayload{std::move(value)};
+  act.target = app::ActionTarget{app::TextActionPayload{std::move(value)}};
   return item;
 }
 
@@ -62,12 +94,12 @@ app::DisplayItem InvocationActionItem(app::ActionKind kind,
                                       std::wstring detail,
                                       app::AliasTarget target) {
   app::DisplayItem item;
-  item.isAction = true;
-  item.action = kind;
-  item.commandKeywords = {label, detail, target.currentAlias};
-  item.commandName = std::move(label);
+  auto& act = item.MutableAction();
+  act.action = kind;
+  act.keywords = {label, detail, target.currentAlias};
+  act.name = std::move(label);
   item.commandDetail = std::move(detail);
-  item.actionTarget = std::move(target);
+  act.target = app::ActionTarget{std::move(target)};
   return item;
 }
 
@@ -77,25 +109,26 @@ std::optional<app::AliasTarget> InvocationTarget(
   target.invocationKey = item.InvocationKey();
   if (target.invocationKey.empty()) return std::nullopt;
 
-  if (item.isCommand) {
-    const CommandDescriptor* descriptor = !item.commandStableId.empty()
-        ? Find(item.commandStableId)
-        : Find(item.command);
+  if (const auto* cmd = item.TryCommand()) {
+    const RawCommand* descriptor = !cmd->stableId.empty()
+        ? FindRaw(cmd->stableId)
+        : FindRaw(cmd->command);
     if (!descriptor) return std::nullopt;
     target.stableId = descriptor->stableId;
     if (const auto alias = settings.commandAliases.find(target.stableId);
         alias != settings.commandAliases.end()) {
       target.currentAlias = alias->second;
     }
-  } else if (item.isSnippet) {
-    target.stableId = item.snippet.keyword;
-    target.currentAlias = item.snippet.keyword;
-  } else if (item.app.source == L"quicklink" || item.app.source == L"script" || item.app.source == L"workspace") {
-    const auto prefix = item.app.source + L":";
-    target.stableId = item.app.id.rfind(prefix, 0) == 0
-        ? item.app.id.substr(prefix.size())
-        : (!item.app.keywords.empty() ? item.app.keywords.front()
-                                      : item.app.name);
+  } else if (const auto* snip = item.TrySnippetPayload()) {
+    target.stableId = snip->snippet.keyword;
+    target.currentAlias = snip->snippet.keyword;
+  } else if (const auto* app = item.TryApp();
+             app && (app->source == L"quicklink" || app->source == L"script" ||
+                     app->source == L"workspace")) {
+    const auto prefix = app->source + L":";
+    target.stableId = app->id.rfind(prefix, 0) == 0
+        ? app->id.substr(prefix.size())
+        : (!app->keywords.empty() ? app->keywords.front() : app->name);
     target.currentAlias = target.stableId;
   } else {
     return std::nullopt;
@@ -109,12 +142,13 @@ void AppendInvocationActions(std::vector<app::DisplayItem>& actions,
   auto target = InvocationTarget(item, settings);
   if (!target) return;
 
-  if (item.isCommand) actions.push_back(InvocationActionItem(
+  if (item.IsCommand()) actions.push_back(InvocationActionItem(
       app::ActionKind::ConfigureCommandShortcut, L"Set Global Shortcut",
       L"Run this command from a keyboard shortcut", *target));
 
-  const bool canonicalKeyword = item.isSnippet ||
-                                item.app.source == L"quicklink" || item.app.source == L"script" || item.app.source == L"workspace";
+  const auto& app = item.App();
+  const bool canonicalKeyword = item.IsSnippet() ||
+                                app.source == L"quicklink" || app.source == L"script" || app.source == L"workspace";
   actions.push_back(InvocationActionItem(
       app::ActionKind::EditAlias,
       canonicalKeyword ? L"Edit Keyword"
@@ -141,42 +175,23 @@ void AppendInvocationActions(std::vector<app::DisplayItem>& actions,
       std::move(*target)));
 }
 
+bool AppMatchesKey(const app::AppEntry& app, std::wstring_view key) {
+  if (key.empty()) return false;
+  return app.id == key || app.path == key || app.launchTarget == key ||
+         app.targetPath == key;
+}
+
 bool HasAppKey(const std::vector<std::wstring>& values,
                const app::AppEntry& app) {
-  for (const auto& key : {app.id, app.path, app.launchTarget,
-                          app.targetPath}) {
+  const std::wstring_view keys[4] = {app.id, app.path, app.launchTarget,
+                                     app.targetPath};
+  for (const std::wstring_view key : keys) {
     if (!key.empty() &&
         std::find(values.begin(), values.end(), key) != values.end()) {
       return true;
     }
   }
   return false;
-}
-
-struct RawCommand {
-  const wchar_t* stableId;
-  app::CommandKind kind;
-  const wchar_t* label;
-  const wchar_t* detail;
-  const wchar_t* keywords;  // '|'-separated
-  const wchar_t* confirmTitle = nullptr;
-  const wchar_t* confirmMessage = nullptr;
-  const wchar_t* confirmAction = nullptr;
-};
-
-std::vector<std::wstring> SplitCommandKeywords(std::wstring_view text) {
-  std::vector<std::wstring> out;
-  std::size_t start = 0;
-  while (start < text.size()) {
-    const std::size_t end = text.find(L'|', start);
-    if (end == std::wstring_view::npos) {
-      if (start < text.size()) out.emplace_back(text.substr(start));
-      break;
-    }
-    if (end > start) out.emplace_back(text.substr(start, end - start));
-    start = end + 1;
-  }
-  return out;
 }
 
 constexpr RawCommand kRawCommands[] = {
@@ -339,12 +354,62 @@ constexpr RawCommand kRawCommands[] = {
      L"record|screen recording|video|selection|region"},
 };
 
+consteval std::size_t MaxCommandKindValue() {
+  std::size_t maxKind = 0;
+  for (const auto& raw : kRawCommands) {
+    const auto value = static_cast<std::size_t>(raw.kind);
+    if (value > maxKind) maxKind = value;
+  }
+  return maxKind;
+}
+
+consteval auto BuildCommandKindIndex() {
+  std::array<std::int16_t, MaxCommandKindValue() + 1> table{};
+  table.fill(-1);
+  for (std::size_t i = 0; i < std::size(kRawCommands); ++i) {
+    table[static_cast<std::size_t>(kRawCommands[i].kind)] =
+        static_cast<std::int16_t>(i);
+  }
+  return table;
+}
+
+constexpr auto kCommandKindIndex = BuildCommandKindIndex();
+
+std::optional<std::size_t> FindRawIndex(app::CommandKind kind) {
+  const auto rawKind = static_cast<std::size_t>(kind);
+  if (rawKind >= kCommandKindIndex.size()) return std::nullopt;
+  const std::int16_t index = kCommandKindIndex[rawKind];
+  if (index < 0) return std::nullopt;
+  return static_cast<std::size_t>(index);
+}
+
+std::optional<std::size_t> FindRawIndex(std::wstring_view stableId) {
+  for (std::size_t i = 0; i < std::size(kRawCommands); ++i) {
+    if (stableId == kRawCommands[i].stableId) return i;
+  }
+  return std::nullopt;
+}
+
+const RawCommand* FindRaw(app::CommandKind kind) {
+  const auto index = FindRawIndex(kind);
+  return index ? &kRawCommands[*index] : nullptr;
+}
+
+const RawCommand* FindRaw(std::wstring_view stableId) {
+  const auto index = FindRawIndex(stableId);
+  return index ? &kRawCommands[*index] : nullptr;
+}
+
 }  // namespace
 
 const std::vector<CommandDescriptor>& Catalog() {
-  static const std::vector<CommandDescriptor> commands = [] {
-    std::vector<CommandDescriptor> out;
-    out.reserve(std::size(kRawCommands));
+  // Immutable for the process lifetime so raw references and pointers returned
+  // by Catalog() and Find() can never dangle across threads. Hot paths
+  // (BuildCommandItems, BuildSearchItem, RequiresConfirmation, ValidateCatalog)
+  // read constexpr kRawCommands[] directly without materializing this table.
+  static const std::vector<CommandDescriptor> kCatalog = [] {
+    std::vector<CommandDescriptor> list;
+    list.reserve(std::size(kRawCommands));
     for (const auto& raw : kRawCommands) {
       CommandDescriptor desc;
       desc.stableId = raw.stableId;
@@ -356,29 +421,29 @@ const std::vector<CommandDescriptor>& Catalog() {
         desc.confirmation = ConfirmationDescriptor{
             raw.confirmTitle, raw.confirmMessage, raw.confirmAction};
       }
-      out.push_back(std::move(desc));
+      list.push_back(std::move(desc));
     }
-    return out;
+    return list;
   }();
-  return commands;
+  return kCatalog;
+}
+
+void FreeCommandCatalogMemory() {
+  // Command metadata lives in constexpr kRawCommands[] in .rdata and there is
+  // no separate PreparedSearchItem cache to evict; keeping Catalog() immutable
+  // prevents dangling pointers in concurrent callers.
 }
 
 const CommandDescriptor* Find(app::CommandKind kind) {
-  const auto& commands = Catalog();
-  const auto found = std::find_if(
-      commands.begin(), commands.end(),
-      [&](const CommandDescriptor& command) { return command.kind == kind; });
-  return found == commands.end() ? nullptr : &*found;
+  const auto index = FindRawIndex(kind);
+  if (!index) return nullptr;
+  return &Catalog()[*index];
 }
 
 const CommandDescriptor* Find(std::wstring_view stableId) {
-  const auto& commands = Catalog();
-  const auto found = std::find_if(
-      commands.begin(), commands.end(),
-      [&](const CommandDescriptor& command) {
-        return command.stableId == stableId;
-      });
-  return found == commands.end() ? nullptr : &*found;
+  const auto index = FindRawIndex(stableId);
+  if (!index) return nullptr;
+  return &Catalog()[*index];
 }
 
 std::vector<app::DisplayItem> BuildCommandItems() {
@@ -388,11 +453,14 @@ std::vector<app::DisplayItem> BuildCommandItems() {
 std::vector<app::DisplayItem> BuildCommandItems(
     const std::map<std::wstring, std::wstring>& aliases) {
   std::vector<app::DisplayItem> items;
-  items.reserve(Catalog().size());
-  for (const auto& descriptor : Catalog()) {
-    const auto alias = aliases.find(descriptor.stableId);
-    items.push_back(CommandItem(
-        descriptor, alias == aliases.end() ? nullptr : &alias->second));
+  items.reserve(std::size(kRawCommands));
+  for (const auto& raw : kRawCommands) {
+    const std::wstring* aliasPtr = nullptr;
+    if (!aliases.empty()) {
+      const auto alias = aliases.find(raw.stableId);
+      if (alias != aliases.end()) aliasPtr = &alias->second;
+    }
+    items.push_back(CommandItem(raw, aliasPtr));
   }
   return items;
 }
@@ -401,10 +469,11 @@ core::SearchItem BuildSearchItem(
     const app::DisplayItem& command,
     const std::map<std::wstring, std::wstring>& aliases) {
   core::SearchItem item;
-  if (!command.isCommand) return item;
-  const CommandDescriptor* descriptor = !command.commandStableId.empty()
-      ? Find(command.commandStableId)
-      : Find(command.command);
+  const auto* cmd = command.TryCommand();
+  if (!cmd) return item;
+  const RawCommand* descriptor = !cmd->stableId.empty()
+      ? FindRaw(cmd->stableId)
+      : FindRaw(cmd->command);
   if (!descriptor) return item;
   item.id = command.InvocationKey();
   if (item.id.empty()) {
@@ -412,15 +481,17 @@ core::SearchItem BuildSearchItem(
   }
   item.kind = L"command";
   item.source = L"command";
-  item.name = command.commandName;
-  item.keywords = descriptor->keywords;
+  item.name = cmd->name;
+  item.keywords = SplitCommandKeywords(descriptor->keywords);
   item.keywords.push_back(descriptor->detail);
   item.keywords.push_back(descriptor->stableId);
   item.systemEssential = true;
-  if (const auto alias = aliases.find(descriptor->stableId);
-      alias != aliases.end()) {
-    const auto validation = core::ValidateAlias(alias->second);
-    if (validation.valid) item.aliases.push_back(validation.value);
+  if (!aliases.empty()) {
+    if (const auto alias = aliases.find(descriptor->stableId);
+        alias != aliases.end()) {
+      const auto validation = core::ValidateAlias(alias->second);
+      if (validation.valid) item.aliases.push_back(validation.value);
+    }
   }
   return item;
 }
@@ -428,7 +499,7 @@ core::SearchItem BuildSearchItem(
 std::vector<app::DisplayItem> BuildActions(
     const app::DisplayItem& target, const app::Settings& settings) {
   std::vector<app::DisplayItem> actions;
-  if (target.isAction && target.action == app::ActionKind::ArrangeWindow) {
+  if (target.IsAction() && target.ActionKindValue() == app::ActionKind::ArrangeWindow) {
     actions.push_back(ActionItem(app::ActionKind::MoveWindowLeftHalf,
                                  L"Left Half", L"Fill the left half", target));
     actions.push_back(ActionItem(app::ActionKind::MoveWindowRightHalf,
@@ -459,25 +530,26 @@ std::vector<app::DisplayItem> BuildActions(
                                  L"Next Display", L"Move to the next monitor", target));
     return actions;
   }
-  if (target.isCommand) {
+  if (target.IsCommand()) {
     AppendInvocationActions(actions, target, settings);
     return actions;
   }
-  if (target.isAction || target.isExtension ||
-      target.isCapability || target.isRunCommand || target.isWebSearch) {
+  if (target.IsAction() || target.IsExtension() || target.IsCapability() ||
+      target.IsRunCommand() || target.IsWebSearch() || target.IsSectionExpander() ||
+      target.IsPhone() || target.HasTimer() || target.HasSetting()) {
     return actions;
   }
-  if (target.isWindow) {
+  if (const auto* win = target.TryWindow()) {
     actions.push_back(ActionItem(app::ActionKind::Switch, L"Switch to Window",
-                                 L"Focus " + target.window.name, target));
+                                 L"Focus " + win->name, target));
     actions.push_back(ActionItem(app::ActionKind::Minimize, L"Minimize Window",
-                                 L"Minimize " + target.window.name, target));
+                                 L"Minimize " + win->name, target));
     actions.push_back(ActionItem(app::ActionKind::MaximizeRestore,
                                  L"Maximize or Restore Window",
                                  L"Toggle window state", target));
     const bool topmost =
-        target.window.hwnd && IsWindow(target.window.hwnd) &&
-        (GetWindowLongPtrW(target.window.hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+        win->hwnd && IsWindow(win->hwnd) &&
+        (GetWindowLongPtrW(win->hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
     actions.push_back(ActionItem(
         app::ActionKind::ToggleAlwaysOnTop,
         topmost ? L"Turn Off Always on Top" : L"Always on Top",
@@ -489,70 +561,71 @@ std::vector<app::DisplayItem> BuildActions(
                                  L"Choose a half, third, quarter, or display", target));
     actions.push_back(ActionItem(app::ActionKind::CloseWindow, L"Close Window",
                                  L"Send close request", target));
-    if (CanEndTask(target.window, GetCurrentProcessId())) {
+    if (CanEndTask(*win, GetCurrentProcessId())) {
       actions.push_back(ActionItem(
           app::ActionKind::EndTask, L"End Task...",
-          L"Force " + (target.window.processName.empty()
-                           ? target.window.name
-                           : target.window.processName) +
+          L"Force " + (win->processName.empty() ? win->name : win->processName) +
               L" to quit; unsaved work is lost",
           target));
     }
     return actions;
   }
-  if (target.isCalculator || target.isConversion) {
+  if (const auto* calc = target.TryCalculation()) {
     actions.push_back(TextActionItem(app::ActionKind::CopyText, L"Copy Result",
                                      L"Copy the result to the clipboard · Ctrl+C",
-                                     target.calculationResult));
+                                     calc->result));
     actions.push_back(TextActionItem(
         app::ActionKind::CopyText, L"Copy Expression and Result",
         L"Copy the complete calculation",
-        target.calculationExpression + L" = " + target.calculationResult));
+        calc->expression + L" = " + calc->result));
     actions.push_back(TextActionItem(app::ActionKind::PasteText, L"Paste Result",
                                      L"Paste the result into the previous app",
-                                     target.calculationResult));
+                                     calc->result));
     return actions;
   }
   // Informational utility rows ("Invalid JSON") have nothing to copy.
-  if (target.utility && target.utility->value.empty()) return actions;
-  if (target.isSnippet || target.isClipboard || target.isSymbol ||
-      target.utility) {
+  if (const auto* utility = target.TryUtility(); utility && utility->value.empty()) {
+    return actions;
+  }
+  if (target.IsSnippet() || target.IsClipboard() || target.IsSymbol() ||
+      target.HasUtility()) {
     std::wstring value;
-    if (target.isSnippet) value = target.snippet.text;
-    else if (target.isClipboard) value = target.clipboard.text;
-    else if (target.isSymbol) value = target.symbol.value;
-    else value = target.utility->value;
+    if (const auto* snip = target.TrySnippetPayload()) value = snip->snippet.text;
+    else if (const auto* clip = target.TryClipboardPayload()) value = clip->entry.text;
+    else if (const auto* sym = target.TrySymbolPayload()) value = sym->symbol.value;
+    else value = target.Utility().value;
     actions.push_back(TextActionItem(app::ActionKind::CopyText, L"Copy",
                                      L"Copy this value to the clipboard · Ctrl+C", value));
     actions.push_back(TextActionItem(app::ActionKind::PasteText, L"Paste",
                                      L"Paste this value into the previous app", value));
-    if (target.isClipboard) {
-      auto pin = TextActionItem(target.clipboard.pinned ? app::ActionKind::UnpinClipboard : app::ActionKind::PinClipboard,
-                                target.clipboard.pinned ? L"Remove from Favorites" : L"Add to Favorites",
+    if (const auto* clip = target.TryClipboardPayload()) {
+      auto pin = TextActionItem(clip->entry.pinned ? app::ActionKind::UnpinClipboard : app::ActionKind::PinClipboard,
+                                clip->entry.pinned ? L"Remove from Favorites" : L"Add to Favorites",
                                 L"Keep this entry when older history is removed", L"");
-      pin.actionTarget = target.clipboard;
+      pin.MutableAction().target = app::ActionTarget{clip->entry};
       actions.push_back(std::move(pin));
       auto remove = TextActionItem(app::ActionKind::DeleteClipboard, L"Delete Entry",
                                    L"Remove this entry from clipboard history · Ctrl+Delete", L"");
-      remove.actionTarget = target.clipboard;
+      remove.MutableAction().target = app::ActionTarget{clip->entry};
       actions.push_back(std::move(remove));
-    } else if (target.isSnippet) {
+    } else if (target.IsSnippet()) {
       AppendInvocationActions(actions, target, settings);
     }
     return actions;
   }
-  if (target.app.source == L"script" || target.app.source == L"workspace") {
+  const auto& app = target.App();
+  if (app.source == L"script" || app.source == L"workspace") {
     actions.push_back(ActionItem(app::ActionKind::Open, L"Open",
-                                 target.app.source == L"script" ? L"Run this PowerShell file" : L"Open this workspace", target));
+                                 app.source == L"script" ? L"Run this PowerShell file" : L"Open this workspace", target));
     AppendInvocationActions(actions, target, settings);
     return actions;
   }
-  const bool isFile = target.app.source == L"file";
+  const bool isFile = app.source == L"file";
   if (isFile) {
     actions.push_back(ActionItem(app::ActionKind::Preview, L"Preview",
                                  L"Show text, image, or metadata preview",
                                  target));
-    if (settings.phoneLinkEnabled && !target.app.fileIsDirectory) {
+    if (settings.phoneLinkEnabled && !app.fileIsDirectory) {
       actions.push_back(ActionItem(app::ActionKind::SendToPhone,
                                    L"Send to Phone",
                                    L"Save a copy in Download/FeatherCast on your phone",
@@ -560,62 +633,62 @@ std::vector<app::DisplayItem> BuildActions(
     }
   }
   actions.push_back(ActionItem(app::ActionKind::Open, L"Open",
-                               L"Launch " + target.app.name, target));
-  if (isFile && !target.app.path.empty()) {
-    if (!target.app.fileIsDirectory) {
+                               L"Launch " + app.name, target));
+  if (isFile && !app.path.empty()) {
+    if (!app.fileIsDirectory) {
       actions.push_back(ActionItem(app::ActionKind::OpenWith, L"Open With...",
                                    L"Choose the app that opens this file", target));
     }
     actions.push_back(ActionItem(
         app::ActionKind::CopyFile,
-        target.app.fileIsDirectory ? L"Copy Folder" : L"Copy File",
+        app.fileIsDirectory ? L"Copy Folder" : L"Copy File",
         L"Copy to the clipboard so you can paste it in Explorer", target));
     actions.push_back(ActionItem(app::ActionKind::ShowProperties, L"Properties",
                                  L"Show the Windows properties dialog", target));
   }
-  if (target.app.source != L"file" && target.app.source != L"quicklink") {
+  if (app.source != L"file" && app.source != L"quicklink") {
     actions.push_back(ActionItem(app::ActionKind::ResetRanking,
                                 L"Reset Ranking",
                                 L"Forget learned choices and recent usage for this app",
                                 target));
   }
-  if (discovery::AdminRouteFor(target.app) !=
+  if (discovery::AdminRouteFor(app) !=
       discovery::AdminLaunchRoute::Unsupported) {
     actions.push_back(ActionItem(app::ActionKind::RunAsAdmin,
                                  L"Run as Administrator",
                                  L"Launch elevated · Ctrl+Shift+Enter", target));
   }
-  if (target.app.launchType != app::LaunchType::Shell &&
-      (!target.app.path.empty() || !target.app.targetPath.empty())) {
+  if (app.launchType != app::LaunchType::Shell &&
+      (!app.path.empty() || !app.targetPath.empty())) {
     actions.push_back(ActionItem(app::ActionKind::OpenLocation,
                                  L"Open File Location",
                                  L"Show app shortcut or target", target));
   }
-  if (!target.app.path.empty() || !target.app.targetPath.empty() ||
-      !target.app.launchTarget.empty()) {
+  if (!app.path.empty() || !app.targetPath.empty() ||
+      !app.launchTarget.empty()) {
     actions.push_back(ActionItem(app::ActionKind::CopyPath, L"Copy Path",
                                  isFile ? L"Copy the full path · Ctrl+C"
                                         : L"Copy app shortcut or target path · Ctrl+C",
                                  target));
   }
-  if (!target.app.id.empty() && target.app.source != L"quicklink" &&
-      target.app.source != L"file") {
+  if (!app.id.empty() && app.source != L"quicklink" &&
+      app.source != L"file") {
     actions.push_back(ActionItem(app::ActionKind::EditAppAlias,
                                  L"Add or Edit Alias",
                                  L"Choose another search name for this app", target));
   }
   // Indexed files are not filtered by the pinned or hidden app lists, so
   // offer only the undo actions for keys that were saved earlier.
-  if (target.app.source == L"quicklink") {
+  if (app.source == L"quicklink") {
     AppendInvocationActions(actions, target, settings);
-  } else if (HasAppKey(settings.pinnedApps, target.app)) {
+  } else if (HasAppKey(settings.pinnedApps, app)) {
     actions.push_back(ActionItem(app::ActionKind::Unpin, L"Unpin",
                                  L"Remove from pinned apps", target));
   } else if (!isFile) {
     actions.push_back(ActionItem(app::ActionKind::Pin, L"Pin",
                                  L"Keep near the top of results", target));
   }
-  if (HasAppKey(settings.hiddenApps, target.app)) {
+  if (HasAppKey(settings.hiddenApps, app)) {
     actions.push_back(ActionItem(app::ActionKind::Unhide, L"Unhide",
                                  L"Show in launcher results", target));
   } else if (!isFile) {
@@ -632,21 +705,21 @@ std::vector<app::DisplayItem> BuildHiddenAppActions(
   std::set<std::wstring> listedKeys;
   for (const auto& key : settings.hiddenApps) {
     if (key.empty() || !listedKeys.insert(key).second) continue;
-    const std::vector<std::wstring> keys{key};
     const auto match = std::find_if(apps.begin(), apps.end(),
                                     [&](const app::AppEntry& entry) {
-                                      return HasAppKey(keys, entry);
+                                      return AppMatchesKey(entry, key);
                                     });
     app::DisplayItem target;
+    auto& targetApp = target.MutableApp();
     if (match != apps.end()) {
       if (!listed.insert(&*match).second) continue;
-      target.app = *match;
+      targetApp = *match;
     } else {
       // The app is no longer installed or discovered; the key still hides it.
-      target.app.id = key;
-      target.app.name = key;
+      targetApp.id = key;
+      targetApp.name = key;
     }
-    std::wstring name = target.app.name.empty() ? key : target.app.name;
+    std::wstring name = targetApp.name.empty() ? key : targetApp.name;
     actions.push_back(ActionItem(
         app::ActionKind::Unhide, name,
         match != apps.end() ? L"Unhide · show in launcher results again"
@@ -680,32 +753,35 @@ bool CanEndTask(const app::WindowEntry& window, DWORD currentProcessId) {
 }
 
 bool IsPersonalizableInvocation(const app::DisplayItem& item) {
+  const auto& app = item.App();
   return !item.InvocationKey().empty() &&
-         (item.isCommand || item.isSnippet ||
-          item.app.source == L"quicklink" || item.app.source == L"script" || item.app.source == L"workspace");
+         (item.IsCommand() || item.IsSnippet() ||
+          app.source == L"quicklink" || app.source == L"script" || app.source == L"workspace");
 }
 
 bool RequiresConfirmation(const app::DisplayItem& item) {
-  if (!item.isCommand) return false;
-  const CommandDescriptor* descriptor = !item.commandStableId.empty()
-      ? Find(item.commandStableId)
-      : Find(item.command);
-  return descriptor && descriptor->confirmation.has_value();
+  const auto* cmd = item.TryCommand();
+  if (!cmd) return false;
+  const RawCommand* descriptor = !cmd->stableId.empty()
+      ? FindRaw(cmd->stableId)
+      : FindRaw(cmd->command);
+  return descriptor && descriptor->confirmTitle != nullptr;
 }
 
 bool RecordsRecentActivation(const app::DisplayItem& item) {
   // Power commands never enter Recent, so the launcher cannot open with
   // "Restart PC" preselected.
-  return IsPersonalizableInvocation(item) && !item.isAction &&
+  return IsPersonalizableInvocation(item) && !item.IsAction() &&
          !RequiresConfirmation(item);
 }
 
 bool ValidateCatalog(std::wstring* error) {
-  std::set<std::wstring> ids;
+  std::set<std::wstring_view> ids;
   std::set<app::CommandKind> kinds;
-  for (const auto& command : Catalog()) {
-    if (command.stableId.empty() || command.label.empty() ||
-        !ids.insert(command.stableId).second ||
+  for (const auto& command : kRawCommands) {
+    const std::wstring_view id = command.stableId ? command.stableId : L"";
+    const std::wstring_view label = command.label ? command.label : L"";
+    if (id.empty() || label.empty() || !ids.insert(id).second ||
         !kinds.insert(command.kind).second) {
       if (error) *error = L"Command identifiers, kinds, and labels must be unique.";
       return false;

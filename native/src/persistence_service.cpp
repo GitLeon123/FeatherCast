@@ -33,8 +33,27 @@ bool PersistenceService::SaveSettingsForStartup(
 
 StorageStartupState PersistenceService::LoadStorageForStartup(
     std::size_t fileLimit, std::size_t clipboardLimit, bool loadFiles,
-    std::size_t clipboardRetentionDays) {
+    std::size_t clipboardRetentionDays, bool loadClipboard) {
   StorageStartupState state;
+  const bool needClipboard = loadClipboard && clipboardLimit > 0;
+  if (!loadFiles && !needClipboard) {
+    std::error_code ec;
+    const bool exists = std::filesystem::exists(databasePath_, ec) && !ec;
+    if (!exists) {
+      state.opened = true;
+      return state;
+    }
+    state.opened = EnsureStorageOpen();
+    if (!state.opened) {
+      state.error = storage_.LastError();
+      return state;
+    }
+    state.recoveredFromCorruption = storage_.RecoveredFromCorruption();
+    state.quarantinedPath = storage_.QuarantinedPath();
+    CloseStorage();
+    return state;
+  }
+
   state.opened = EnsureStorageOpen();
   if (!state.opened) {
     state.error = storage_.LastError();
@@ -44,13 +63,15 @@ StorageStartupState PersistenceService::LoadStorageForStartup(
   state.recoveredFromCorruption = storage_.RecoveredFromCorruption();
   state.quarantinedPath = storage_.QuarantinedPath();
   if (loadFiles) state.files = storage_.LoadFileIndex(fileLimit);
-  if (!storage_.PruneClipboardHistory(clipboardLimit,
-                                      clipboardRetentionDays)) {
-    state.opened = false;
-    state.error = storage_.LastError();
-    return state;
+  if (needClipboard) {
+    if (!storage_.PruneClipboardHistory(clipboardLimit,
+                                        clipboardRetentionDays)) {
+      state.opened = false;
+      state.error = storage_.LastError();
+      return state;
+    }
+    state.clipboard = storage_.LoadClipboardHistory(clipboardLimit);
   }
-  state.clipboard = storage_.LoadClipboardHistory(clipboardLimit);
   storage_.ReleaseMemory();
   return state;
 }
@@ -68,7 +89,7 @@ bool PersistenceService::LoadFileIndexAsync(std::size_t limit,
   });
 }
 
-void PersistenceService::Start() {
+void PersistenceService::Start(std::chrono::milliseconds idleTimeout) {
   {
     std::lock_guard lock(deferrableMutex_);
     if (deferrableStop_.stop_requested()) deferrableStop_ = std::stop_source();
@@ -79,9 +100,11 @@ void PersistenceService::Start() {
       [this]() {
         if (storage_.IsOpen()) {
           storage_.ReleaseMemory();
+          CloseStorage();
           performance::TrimIdleMemory(false);
         }
-      });
+      },
+      idleTimeout);
 }
 
 void PersistenceService::Stop(bool drainPending) {
@@ -90,7 +113,7 @@ void PersistenceService::Stop(bool drainPending) {
     deferrableStop_.request_stop();
   }
   executor_.Shutdown(drainPending);
-  storage_.Close();
+  CloseStorage();
   std::lock_guard lock(settingsMutex_);
   pendingSettings_.reset();
   settingsSaveScheduled_ = false;
@@ -160,6 +183,13 @@ bool PersistenceService::LoadTimers() {
   return executor_.Submit([this](std::stop_token token) {
     if (token.stop_requested()) return;
     timers::State state;
+    if (!storage_.IsOpen()) {
+      std::error_code ec;
+      if (!std::filesystem::exists(databasePath_, ec) && !ec) {
+        Emit(TimersLoaded{std::move(state), {}});
+        return;
+      }
+    }
     if (EnsureStorageOpen()) state = storage_.LoadTimers();
     Emit(TimersLoaded{std::move(state), storage_.LastError()});
   });
@@ -233,8 +263,14 @@ bool PersistenceService::MergeFileIndex(
         // A stop during extraction may have cut a file's text short; keep the
         // stored index as it was rather than writing a partial merge.
         if (abandoned()) return;
-        const bool succeeded = storage_.UpdateFileIndex(merged, preserveRoots);
-        if (succeeded) storage_.ReleaseMemory();
+        const bool succeeded = storage_.UpdateFileIndexAndReleaseContent(
+            merged, preserveRoots, deferred);
+        if (abandoned()) return;
+        if (succeeded) {
+          storage_.ReleaseMemory();
+        } else {
+          for (auto& entry : merged) std::wstring{}.swap(entry.contentText);
+        }
         Emit(FileIndexMerged{
             generation, succeeded, succeeded ? std::move(merged)
                                              : std::vector<storage::FileIndexEntry>{},
@@ -299,7 +335,20 @@ std::stop_token PersistenceService::DeferrableStopToken() {
 }
 
 bool PersistenceService::EnsureStorageOpen() {
-  return storage_.IsOpen() || storage_.Open(databasePath_);
+  if (storage_.IsOpen()) return true;
+  if (storage_.Open(databasePath_, integrityCheckedThisSession_)) {
+    integrityCheckedThisSession_ = true;
+    storageOpen_.store(true, std::memory_order_release);
+    return true;
+  }
+  integrityCheckedThisSession_ = false;
+  storageOpen_.store(false, std::memory_order_release);
+  return false;
+}
+
+void PersistenceService::CloseStorage() {
+  storage_.Close();
+  storageOpen_.store(false, std::memory_order_release);
 }
 
 void PersistenceService::Emit(Event event) const {

@@ -1,3 +1,4 @@
+#include "capability_catalog.hpp"
 #include "clock_utilities.hpp"
 #include "audio_volume.hpp"
 #include "capture_service.hpp"
@@ -34,7 +35,7 @@ using feathercast::window_layout::Rect;
 bool HasAction(const std::vector<feathercast::app::DisplayItem>& actions,
                feathercast::app::ActionKind kind) {
   return std::any_of(actions.begin(), actions.end(), [&](const auto& item) {
-    return item.isAction && item.action == kind;
+    return item.IsAction() && item.ActionKindValue() == kind;
   });
 }
 
@@ -42,26 +43,28 @@ void AssertTextActions(const feathercast::app::DisplayItem& item,
                        const std::wstring& expectedValue) {
   const auto actions = feathercast::commands::BuildActions(
       item, feathercast::app::Settings{});
-  assert(actions.size() == (item.isClipboard ? 4 : (item.isSnippet ? 5 : 2)));
-  assert(actions[0].action == feathercast::app::ActionKind::CopyText);
+  assert(actions.size() == (item.IsClipboard() ? 4 : (item.IsSnippet() ? 5 : 2)));
+  assert(actions[0].ActionKindValue() == feathercast::app::ActionKind::CopyText);
   assert(actions[0].commandDetail.find(L"Ctrl+C") != std::wstring::npos);
-  assert(actions[1].action == feathercast::app::ActionKind::PasteText);
+  assert(actions[1].ActionKindValue() == feathercast::app::ActionKind::PasteText);
   for (const auto& action : actions) {
-    if (action.action == feathercast::app::ActionKind::PinClipboard ||
-        action.action == feathercast::app::ActionKind::DeleteClipboard) {
-      assert(std::get<feathercast::app::ClipboardEntry>(action.actionTarget).text == expectedValue);
+    const auto kind = action.ActionKindValue();
+    const auto& target = action.ActionTargetValue();
+    if (kind == feathercast::app::ActionKind::PinClipboard ||
+        kind == feathercast::app::ActionKind::DeleteClipboard) {
+      assert(std::get<feathercast::app::ClipboardEntry>(target).text == expectedValue);
       continue;
     }
-    if (action.action == feathercast::app::ActionKind::EditAlias ||
-        action.action == feathercast::app::ActionKind::ResetRanking ||
-        action.action == feathercast::app::ActionKind::PinInvocation) {
-      const auto* target =
-          std::get_if<feathercast::app::AliasTarget>(&action.actionTarget);
-      assert(target && target->invocationKey == item.InvocationKey());
+    if (kind == feathercast::app::ActionKind::EditAlias ||
+        kind == feathercast::app::ActionKind::ResetRanking ||
+        kind == feathercast::app::ActionKind::PinInvocation) {
+      const auto* aliasTarget =
+          std::get_if<feathercast::app::AliasTarget>(&target);
+      assert(aliasTarget && aliasTarget->invocationKey == item.InvocationKey());
       continue;
     }
     const auto* payload =
-        std::get_if<feathercast::app::TextActionPayload>(&action.actionTarget);
+        std::get_if<feathercast::app::TextActionPayload>(&target);
     assert(payload && payload->value == expectedValue);
   }
 }
@@ -107,7 +110,7 @@ const feathercast::app::DisplayItem* FindAction(
     const std::vector<feathercast::app::DisplayItem>& actions,
     feathercast::app::ActionKind kind) {
   const auto found = std::find_if(actions.begin(), actions.end(), [&](const auto& item) {
-    return item.isAction && item.action == kind;
+    return item.IsAction() && item.ActionKindValue() == kind;
   });
   return found == actions.end() ? nullptr : &*found;
 }
@@ -119,26 +122,28 @@ void TestResultActionAdditions() {
   const feathercast::app::Settings noSettings;
 
   feathercast::app::DisplayItem clip;
-  clip.isClipboard = true;
-  clip.clipboard = {L"42", L"secret", L"secret", 1, false};
+  clip.MutableClipboardPayload().entry = {L"42", L"secret", L"secret", 1, false};
   const auto clipActions = feathercast::commands::BuildActions(clip, noSettings);
   const auto* remove = FindAction(clipActions, ActionKind::DeleteClipboard);
-  assert(remove && remove->commandName == L"Delete Entry");
+  assert(remove && remove->CommandName() == L"Delete Entry");
   assert(remove->commandDetail.find(L"Ctrl+Delete") != std::wstring::npos);
-  assert(std::get<feathercast::app::ClipboardEntry>(remove->actionTarget).id == L"42");
+  assert(std::get<feathercast::app::ClipboardEntry>(remove->ActionTargetValue()).id == L"42");
 
   feathercast::app::DisplayItem file;
-  file.app.id = L"file:C:\\Docs\\report.txt";
-  file.app.name = L"report.txt";
-  file.app.path = L"C:\\Docs\\report.txt";
-  file.app.launchTarget = file.app.path;
-  file.app.source = L"file";
-  file.app.launchType = feathercast::app::LaunchType::Exe;
+  {
+    auto& f = file.MutableApp();
+    f.id = L"file:C:\\Docs\\report.txt";
+    f.name = L"report.txt";
+    f.path = L"C:\\Docs\\report.txt";
+    f.launchTarget = f.path;
+    f.source = L"file";
+    f.launchType = feathercast::app::LaunchType::Exe;
+  }
   auto fileActions = feathercast::commands::BuildActions(file, noSettings);
   assert(HasAction(fileActions, ActionKind::OpenWith));
   assert(HasAction(fileActions, ActionKind::ShowProperties));
   const auto* copyFile = FindAction(fileActions, ActionKind::CopyFile);
-  assert(copyFile && copyFile->commandName == L"Copy File");
+  assert(copyFile && copyFile->CommandName() == L"Copy File");
   const auto* copyPath = FindAction(fileActions, ActionKind::CopyPath);
   assert(copyPath && copyPath->commandDetail.find(L"Ctrl+C") != std::wstring::npos);
   assert(!HasAction(fileActions, ActionKind::Pin));
@@ -147,24 +152,27 @@ void TestResultActionAdditions() {
   assert(!HasAction(fileActions, ActionKind::Unhide));
   // Keys saved by older versions can still be removed.
   feathercast::app::Settings stale;
-  stale.pinnedApps = {file.app.id};
-  stale.hiddenApps = {file.app.path};
+  stale.pinnedApps = {file.App().id};
+  stale.hiddenApps = {file.App().path};
   fileActions = feathercast::commands::BuildActions(file, stale);
   assert(HasAction(fileActions, ActionKind::Unpin));
   assert(HasAction(fileActions, ActionKind::Unhide));
-  file.app.fileIsDirectory = true;
+  file.MutableApp().fileIsDirectory = true;
   fileActions = feathercast::commands::BuildActions(file, noSettings);
   assert(!HasAction(fileActions, ActionKind::OpenWith));
   copyFile = FindAction(fileActions, ActionKind::CopyFile);
-  assert(copyFile && copyFile->commandName == L"Copy Folder");
+  assert(copyFile && copyFile->CommandName() == L"Copy Folder");
   assert(HasAction(fileActions, ActionKind::ShowProperties));
 
   feathercast::app::DisplayItem app;
-  app.app.id = L"app:test";
-  app.app.name = L"Test App";
-  app.app.source = L"start-menu";
-  app.app.launchType = feathercast::app::LaunchType::Exe;
-  app.app.launchTarget = L"C:\\Apps\\Test App.exe";
+  {
+    auto& a = app.MutableApp();
+    a.id = L"app:test";
+    a.name = L"Test App";
+    a.source = L"start-menu";
+    a.launchType = feathercast::app::LaunchType::Exe;
+    a.launchTarget = L"C:\\Apps\\Test App.exe";
+  }
   const auto appActions = feathercast::commands::BuildActions(app, noSettings);
   assert(HasAction(appActions, ActionKind::Pin));
   assert(HasAction(appActions, ActionKind::Hide));
@@ -196,25 +204,27 @@ void TestResultActionAdditions() {
                                        0, 0, 10, 10, nullptr, nullptr, nullptr, nullptr);
   assert(topmost);
   feathercast::app::DisplayItem windowItem;
-  windowItem.isWindow = true;
-  windowItem.window.hwnd = topmost;
-  windowItem.window.pid = GetCurrentProcessId();
-  windowItem.window.name = L"FeatherCast topmost test";
-  windowItem.window.processName = L"feathercastproductivitypacktests";
+  {
+    auto& win = windowItem.MutableWindow();
+    win.hwnd = topmost;
+    win.pid = GetCurrentProcessId();
+    win.name = L"FeatherCast topmost test";
+    win.processName = L"feathercastproductivitypacktests";
+  }
   auto windowActions = feathercast::commands::BuildActions(windowItem, noSettings);
   const auto* onTop = FindAction(windowActions, ActionKind::ToggleAlwaysOnTop);
-  assert(onTop && onTop->commandName == L"Turn Off Always on Top");
+  assert(onTop && onTop->CommandName() == L"Turn Off Always on Top");
   // The test process is the current process, so End Task is not offered.
   assert(!HasAction(windowActions, ActionKind::EndTask));
   assert(SetWindowPos(topmost, HWND_NOTOPMOST, 0, 0, 0, 0,
                       SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE));
   windowActions = feathercast::commands::BuildActions(windowItem, noSettings);
   onTop = FindAction(windowActions, ActionKind::ToggleAlwaysOnTop);
-  assert(onTop && onTop->commandName == L"Always on Top");
-  windowItem.window.pid = GetCurrentProcessId() + 1;
+  assert(onTop && onTop->CommandName() == L"Always on Top");
+  windowItem.MutableWindow().pid = GetCurrentProcessId() + 1;
   windowActions = feathercast::commands::BuildActions(windowItem, noSettings);
   const auto* endTask = FindAction(windowActions, ActionKind::EndTask);
-  assert(endTask && std::get_if<feathercast::app::WindowEntry>(&endTask->actionTarget));
+  assert(endTask && std::get_if<feathercast::app::WindowEntry>(&endTask->ActionTargetValue()));
   DestroyWindow(topmost);
 
   // Hidden apps resolve to known apps, list unknown keys, and de-duplicate.
@@ -228,11 +238,11 @@ void TestResultActionAdditions() {
   hidden.hiddenApps = {L"app:alpha", L"C:\\Alpha.lnk", L"app:gone", L"app:gone", L""};
   const auto hiddenActions = feathercast::commands::BuildHiddenAppActions(apps, hidden);
   assert(hiddenActions.size() == 2);
-  assert(hiddenActions[0].action == ActionKind::Unhide);
-  assert(hiddenActions[0].commandName == L"Alpha");
-  assert(std::get<feathercast::app::AppEntry>(hiddenActions[0].actionTarget).id == L"app:alpha");
-  assert(hiddenActions[1].commandName == L"app:gone");
-  assert(std::get<feathercast::app::AppEntry>(hiddenActions[1].actionTarget).id == L"app:gone");
+  assert(hiddenActions[0].ActionKindValue() == ActionKind::Unhide);
+  assert(hiddenActions[0].CommandName() == L"Alpha");
+  assert(std::get<feathercast::app::AppEntry>(hiddenActions[0].ActionTargetValue()).id == L"app:alpha");
+  assert(hiddenActions[1].CommandName() == L"app:gone");
+  assert(std::get<feathercast::app::AppEntry>(hiddenActions[1].ActionTargetValue()).id == L"app:gone");
   assert(feathercast::commands::BuildHiddenAppActions(apps, noSettings).empty());
 
   // The command catalog offers the new system commands.
@@ -240,6 +250,62 @@ void TestResultActionAdditions() {
   assert(hibernate && hibernate->confirmation);
   assert(feathercast::commands::Find(feathercast::app::CommandKind::KeepAwake));
   assert(feathercast::commands::Find(feathercast::app::CommandKind::HiddenApps));
+
+  // Non-app items (section expanders, phone items, timers, settings) must not
+  // fall through into app actions in BuildActions.
+  {
+    feathercast::app::DisplayItem expander;
+    {
+      auto& exp = expander.MutableSectionExpander();
+      exp.sectionTitle = L"Apps";
+      exp.hiddenResultCount = 3;
+    }
+    assert(feathercast::commands::BuildActions(expander, noSettings).empty());
+
+    feathercast::app::DisplayItem phoneItem;
+    phoneItem.MutablePhone();
+    assert(feathercast::commands::BuildActions(phoneItem, noSettings).empty());
+
+    feathercast::app::DisplayItem timerItem;
+    timerItem.MutableTimer().request = feathercast::timers::Request{
+        feathercast::timers::Action::Open, 1};
+    assert(feathercast::commands::BuildActions(timerItem, noSettings).empty());
+
+    feathercast::app::DisplayItem settingItem;
+    settingItem.MutableSetting().settingId = L"appearance.animations";
+    assert(feathercast::commands::BuildActions(settingItem, noSettings).empty());
+  }
+
+  // FreeCommandCatalogMemory preserves pointer/reference stability for callers
+  // holding Find()/Catalog() results across threads.
+  const auto* volumeBefore = feathercast::commands::Find(L"volume-up");
+  assert(volumeBefore ==
+         feathercast::commands::Find(feathercast::app::CommandKind::VolumeUp));
+  feathercast::commands::FreeCommandCatalogMemory();
+  assert(feathercast::commands::Find(L"volume-up") == volumeBefore);
+  assert(volumeBefore->stableId == L"volume-up");
+  assert(!feathercast::commands::Catalog().empty());
+
+  // "Search symbols" capability seeds ":arrow" (required by symbol search),
+  // and FreeCapabilityMemory releases only the prepared search cache without
+  // invalidating pointers into Catalog() or concurrent Search() results.
+  const auto& capCatalog = feathercast::capabilities::Catalog();
+  const auto symCap = std::find_if(capCatalog.begin(), capCatalog.end(),
+                                   [](const auto& c) { return c.stableId == L"symbols"; });
+  assert(symCap != capCatalog.end());
+  const auto* symCapPtr = &*symCap;
+  assert(symCapPtr->example == L":arrow");
+  assert(symCapPtr->action.kind == feathercast::app::CapabilityActionKind::SeedQuery);
+  assert(symCapPtr->action.query == L":arrow");
+  const auto capHitsBefore = feathercast::capabilities::Search(L"unicode");
+  assert(std::find(capHitsBefore.begin(), capHitsBefore.end(), symCapPtr) !=
+         capHitsBefore.end());
+  feathercast::capabilities::FreeCapabilityMemory();
+  assert(symCapPtr->stableId == L"symbols");
+  assert(&feathercast::capabilities::Catalog() == &capCatalog);
+  const auto capHits = feathercast::capabilities::Search(L"unicode");
+  assert(!capHits.empty());
+  assert(std::find(capHits.begin(), capHits.end(), symCapPtr) != capHits.end());
 }
 
 }  // namespace
@@ -1107,14 +1173,14 @@ int main() {
       feathercast::commands::BuildCommandItems(commandAliases);
   const auto aliasedVolume = std::find_if(
       aliasedCommands.begin(), aliasedCommands.end(), [](const auto& item) {
-        return item.command == feathercast::app::CommandKind::VolumeUp;
+        return item.CommandKindValue() == feathercast::app::CommandKind::VolumeUp;
       });
   assert(aliasedVolume != aliasedCommands.end());
-  assert(aliasedVolume->commandStableId == L"volume-up");
+  assert(aliasedVolume->CommandStableId() == L"volume-up");
   assert(aliasedVolume->InvocationKey() == L"command:volume-up");
-  assert(std::find(aliasedVolume->commandKeywords.begin(),
-                   aliasedVolume->commandKeywords.end(), L"Louder Now") !=
-         aliasedVolume->commandKeywords.end());
+  assert(std::find(aliasedVolume->CommandKeywords().begin(),
+                   aliasedVolume->CommandKeywords().end(), L"Louder Now") !=
+         aliasedVolume->CommandKeywords().end());
   const auto aliasedVolumeSearch =
       feathercast::commands::BuildSearchItem(*aliasedVolume, commandAliases);
   assert(aliasedVolumeSearch.id == L"command:volume-up");
@@ -1136,18 +1202,18 @@ int main() {
                    feathercast::app::ActionKind::UnpinInvocation));
   const auto editAlias = std::find_if(
       commandActions.begin(), commandActions.end(), [](const auto& item) {
-        return item.action == feathercast::app::ActionKind::EditAlias;
+        return item.ActionKindValue() == feathercast::app::ActionKind::EditAlias;
       });
   assert(editAlias != commandActions.end());
   const auto* aliasTarget = std::get_if<feathercast::app::AliasTarget>(
-      &editAlias->actionTarget);
+      &editAlias->ActionTargetValue());
   assert(aliasTarget && aliasTarget->stableId == L"volume-up" &&
          aliasTarget->invocationKey == L"command:volume-up" &&
          aliasTarget->currentAlias == L"Louder Now");
   assert(feathercast::commands::IsPersonalizableInvocation(*aliasedVolume));
   assert(feathercast::commands::RecordsRecentActivation(*aliasedVolume));
   for (const auto& command : feathercast::commands::BuildCommandItems()) {
-    const auto* descriptor = feathercast::commands::Find(command.commandStableId);
+    const auto* descriptor = feathercast::commands::Find(command.CommandStableId());
     assert(descriptor);
     // Commands that ask for confirmation never enter the Recent section.
     assert(feathercast::commands::RequiresConfirmation(command) ==
@@ -1203,16 +1269,18 @@ int main() {
   }
 
   feathercast::app::DisplayItem windowItem;
-  windowItem.isWindow = true;
-  windowItem.window.hwnd = reinterpret_cast<HWND>(0x1234);
-  windowItem.window.name = L"Test Window";
+  {
+    auto& win = windowItem.MutableWindow();
+    win.hwnd = reinterpret_cast<HWND>(0x1234);
+    win.name = L"Test Window";
+  }
   const auto windowActions = feathercast::commands::BuildActions(
       windowItem, feathercast::app::Settings{});
   assert(HasAction(windowActions,
                    feathercast::app::ActionKind::ArrangeWindow));
   const auto arrange = std::find_if(
       windowActions.begin(), windowActions.end(), [](const auto& item) {
-        return item.action == feathercast::app::ActionKind::ArrangeWindow;
+        return item.ActionKindValue() == feathercast::app::ActionKind::ArrangeWindow;
       });
   assert(arrange != windowActions.end());
   const auto arrangeActions = feathercast::commands::BuildActions(
@@ -1237,35 +1305,38 @@ int main() {
   }
   for (const auto& action : arrangeActions) {
     const auto* target =
-        std::get_if<feathercast::app::WindowEntry>(&action.actionTarget);
-    assert(target && target->hwnd == windowItem.window.hwnd);
+        std::get_if<feathercast::app::WindowEntry>(&action.ActionTargetValue());
+    assert(target && target->hwnd == windowItem.Window().hwnd);
   }
 
   feathercast::app::DisplayItem appItem;
-  appItem.app.id = L"app:test";
-  appItem.app.name = L"Test App";
-  appItem.app.source = L"start-menu";
-  appItem.app.launchType = feathercast::app::LaunchType::Exe;
-  appItem.app.launchTarget = L"C:\\Apps\\Test App.exe";
+  {
+    auto& a = appItem.MutableApp();
+    a.id = L"app:test";
+    a.name = L"Test App";
+    a.source = L"start-menu";
+    a.launchType = feathercast::app::LaunchType::Exe;
+    a.launchTarget = L"C:\\Apps\\Test App.exe";
+  }
   const auto appActions = feathercast::commands::BuildActions(
       appItem, feathercast::app::Settings{});
   assert(HasAction(appActions, feathercast::app::ActionKind::RunAsAdmin));
   const auto runAsAdmin = std::find_if(
       appActions.begin(), appActions.end(), [](const auto& item) {
-        return item.action == feathercast::app::ActionKind::RunAsAdmin;
+        return item.ActionKindValue() == feathercast::app::ActionKind::RunAsAdmin;
       });
   assert(runAsAdmin != appActions.end());
   assert(runAsAdmin->commandDetail.find(L"Ctrl+Shift+Enter") !=
          std::wstring::npos);
-  appItem.app.launchType = feathercast::app::LaunchType::Shell;
-  appItem.app.launchTarget = L"example://open";
-  appItem.app.adminSupported = true;  // A stale flag must not expose admin.
+  appItem.MutableApp().launchType = feathercast::app::LaunchType::Shell;
+  appItem.MutableApp().launchTarget = L"example://open";
+  appItem.MutableApp().adminSupported = true;  // A stale flag must not expose admin.
   assert(!HasAction(feathercast::commands::BuildActions(
                         appItem, feathercast::app::Settings{}),
                     feathercast::app::ActionKind::RunAsAdmin));
-  appItem.app.launchType = feathercast::app::LaunchType::AppsFolder;
-  appItem.app.launchTarget = L"Publisher.App!Main";
-  appItem.app.adminSupported = false;
+  appItem.MutableApp().launchType = feathercast::app::LaunchType::AppsFolder;
+  appItem.MutableApp().launchTarget = L"Publisher.App!Main";
+  appItem.MutableApp().adminSupported = false;
   assert(HasAction(feathercast::commands::BuildActions(
                        appItem, feathercast::app::Settings{}),
                    feathercast::app::ActionKind::RunAsAdmin));
@@ -1273,9 +1344,12 @@ int main() {
                    feathercast::app::ActionKind::EditAppAlias));
 
   feathercast::app::DisplayItem calculation;
-  calculation.isCalculator = true;
-  calculation.calculationExpression = L"6 * 7";
-  calculation.calculationResult = L"42";
+  {
+    auto& calc = calculation.MutableCalculation();
+    calc.isConversion = false;
+    calc.expression = L"6 * 7";
+    calc.result = L"42";
+  }
   const auto calculationActions = feathercast::commands::BuildActions(
       calculation, feathercast::app::Settings{});
   assert(calculationActions.size() == 3);
@@ -1284,35 +1358,42 @@ int main() {
   assert(HasAction(calculationActions,
                    feathercast::app::ActionKind::PasteText));
   const auto* complete = std::get_if<feathercast::app::TextActionPayload>(
-      &calculationActions[1].actionTarget);
+      &calculationActions[1].ActionTargetValue());
   assert(complete && complete->value == L"6 * 7 = 42");
 
   feathercast::app::DisplayItem conversion = calculation;
-  conversion.isCalculator = false;
-  conversion.isConversion = true;
-  conversion.calculationExpression = L"1 km to m";
-  conversion.calculationResult = L"1,000 m";
+  {
+    auto& conv = conversion.MutableCalculation();
+    conv.isConversion = true;
+    conv.expression = L"1 km to m";
+    conv.result = L"1,000 m";
+  }
   const auto conversionActions = feathercast::commands::BuildActions(
       conversion, feathercast::app::Settings{});
   assert(conversionActions.size() == 3);
   const auto* conversionComplete =
       std::get_if<feathercast::app::TextActionPayload>(
-          &conversionActions[1].actionTarget);
+          &conversionActions[1].ActionTargetValue());
   assert(conversionComplete &&
          conversionComplete->value == L"1 km to m = 1,000 m");
 
   feathercast::app::DisplayItem snippet;
-  snippet.isSnippet = true;
-  snippet.snippet.keyword = L"reuse";
-  snippet.snippet.name = L"Reusable text";
-  snippet.snippet.text = L"Reusable text";
-  AssertTextActions(snippet, snippet.snippet.text);
+  {
+    auto& s = snippet.MutableSnippetPayload().snippet;
+    s.keyword = L"reuse";
+    s.name = L"Reusable text";
+    s.text = L"Reusable text";
+  }
+  AssertTextActions(snippet, snippet.Snippet().text);
   assert(snippet.InvocationKey() == L"snippet:reuse");
   assert(feathercast::commands::RecordsRecentActivation(snippet));
   feathercast::app::DisplayItem quicklink;
-  quicklink.app.id = L"quicklink:docs";
-  quicklink.app.name = L"Documentation";
-  quicklink.app.source = L"quicklink";
+  {
+    auto& q = quicklink.MutableApp();
+    q.id = L"quicklink:docs";
+    q.name = L"Documentation";
+    q.source = L"quicklink";
+  }
   const auto quicklinkActions = feathercast::commands::BuildActions(
       quicklink, feathercast::app::Settings{});
   assert(HasAction(quicklinkActions,
@@ -1322,82 +1403,107 @@ int main() {
   assert(quicklink.InvocationKey() == L"quicklink:docs");
   assert(feathercast::commands::RecordsRecentActivation(quicklink));
   feathercast::app::DisplayItem clipboard;
-  clipboard.isClipboard = true;
-  clipboard.clipboard.text = L"Clipboard text";
-  AssertTextActions(clipboard, clipboard.clipboard.text);
+  clipboard.MutableClipboardPayload().entry.text = L"Clipboard text";
+  AssertTextActions(clipboard, clipboard.Clipboard().text);
   feathercast::app::DisplayItem symbol;
-  symbol.isSymbol = true;
-  symbol.symbol.value = L"\u221e";
-  AssertTextActions(symbol, symbol.symbol.value);
+  symbol.MutableSymbolPayload().symbol.value = L"\u221e";
+  AssertTextActions(symbol, symbol.Symbol().value);
   feathercast::app::DisplayItem utility;
-  utility.utility = feathercast::app::UtilityResult{
+  utility.MutableUtility() = feathercast::app::UtilityResult{
       feathercast::app::UtilityKind::LocalTime, L"local-time", L"Local Time",
       L"12:34:56", {L"time"}};
-  AssertTextActions(utility, utility.utility->value);
+  AssertTextActions(utility, utility.Utility().value);
 
   auto snapshot = std::make_shared<feathercast::app::SearchSnapshot>();
   feathercast::app::DisplayItem notepad;
-  notepad.app.id = L"app:notepad";
-  notepad.app.name = L"Notepad";
-  notepad.app.source = L"shortcut";
+  {
+    auto& n = notepad.MutableApp();
+    n.id = L"app:notepad";
+    n.name = L"Notepad";
+    n.source = L"shortcut";
+  }
   snapshot->pool.push_back(notepad);
   feathercast::core::SearchItem searchItem;
-  searchItem.id = notepad.app.id;
-  searchItem.name = notepad.app.name;
-  searchItem.source = notepad.app.source;
+  searchItem.id = notepad.App().id;
+  searchItem.name = notepad.App().name;
+  searchItem.source = notepad.App().source;
   searchItem.kind = L"app";
   snapshot->searchItems.push_back(
       feathercast::core::PrepareSearchItem(searchItem));
 
+  auto emptySnapshot = std::make_shared<feathercast::app::SearchSnapshot>();
   feathercast::app::DisplayItem pinnedApp;
-  pinnedApp.app.id = L"app:pinned";
-  pinnedApp.app.name = L"Pinned Launcher";
-  pinnedApp.app.source = L"shortcut";
+  {
+    auto& a = pinnedApp.MutableApp();
+    a.id = L"app:pinned";
+    a.name = L"Pinned Launcher";
+    a.source = L"shortcut";
+  }
   feathercast::app::DisplayItem recentApp;
-  recentApp.app.id = L"app:recent";
-  recentApp.app.name = L"Recent Launcher";
-  recentApp.app.source = L"shortcut";
+  {
+    auto& a = recentApp.MutableApp();
+    a.id = L"app:recent";
+    a.name = L"Recent Launcher";
+    a.source = L"shortcut";
+  }
   feathercast::app::DisplayItem remainingApp;
-  remainingApp.app.id = L"app:remaining";
-  remainingApp.app.name = L"Remaining Launcher";
-  remainingApp.app.source = L"shortcut";
+  {
+    auto& a = remainingApp.MutableApp();
+    a.id = L"app:remaining";
+    a.name = L"Remaining Launcher";
+    a.source = L"shortcut";
+  }
   feathercast::app::DisplayItem indexedFile;
-  indexedFile.app.id = L"file:indexed";
-  indexedFile.app.name = L"Indexed file";
-  indexedFile.app.source = L"file";
+  {
+    auto& a = indexedFile.MutableApp();
+    a.id = L"file:indexed";
+    a.name = L"Indexed file";
+    a.source = L"file";
+  }
   feathercast::app::DisplayItem windowsSetting;
-  windowsSetting.app.id = L"windows-settings:test";
-  windowsSetting.app.name = L"Windows Settings";
-  windowsSetting.app.source = L"windows-settings";
-  snapshot->pinned = {*aliasedVolume, pinnedApp};
-  snapshot->recent = {snippet, recentApp, *aliasedVolume, quicklink};
-  snapshot->appItems = {
-      pinnedApp, recentApp, remainingApp, indexedFile, windowsSetting,
-      quicklink};
+  {
+    auto& a = windowsSetting.MutableApp();
+    a.id = L"windows-settings:test";
+    a.name = L"Windows Settings";
+    a.source = L"windows-settings";
+  }
+  const auto volIdx = emptySnapshot->AddToPool(*aliasedVolume);
+  const auto pinnedIdx = emptySnapshot->AddToPool(pinnedApp);
+  const auto snippetIdx = emptySnapshot->AddToPool(snippet);
+  const auto recentIdx = emptySnapshot->AddToPool(recentApp);
+  const auto quicklinkIdx = emptySnapshot->AddToPool(quicklink);
+  const auto remainingIdx = emptySnapshot->AddToPool(remainingApp);
+  const auto indexedFileIdx = emptySnapshot->AddToPool(indexedFile);
+  const auto windowsSettingIdx = emptySnapshot->AddToPool(windowsSetting);
+  emptySnapshot->pinned = {volIdx, pinnedIdx};
+  emptySnapshot->recent = {snippetIdx, recentIdx, volIdx, quicklinkIdx};
+  emptySnapshot->appItems = {
+      pinnedIdx, recentIdx, remainingIdx, indexedFileIdx, windowsSettingIdx,
+      quicklinkIdx};
 
   feathercast::app::QueryRequest emptyRequest;
   emptyRequest.empty = true;
   emptyRequest.limit = 20;
-  emptyRequest.snapshot = snapshot;
+  emptyRequest.snapshot = emptySnapshot;
   const auto emptyResults =
       feathercast::search_pipeline::ComputeResults(emptyRequest);
   assert(!emptyResults.sections.empty());
   assert(emptyResults.sections[0].title == L"Favorites");
   assert(emptyResults.sections[0].items.size() == 2);
-  assert(emptyResults.sections[0].items[0].commandStableId == L"volume-up");
-  assert(emptyResults.sections[0].items[1].app.id == L"app:pinned");
+  assert(emptyResults.sections[0].items[0].CommandStableId() == L"volume-up");
+  assert(emptyResults.sections[0].items[1].App().id == L"app:pinned");
   assert(emptyResults.sections[1].title == L"Recent");
   assert(emptyResults.sections[1].items.size() == 3);
-  assert(emptyResults.sections[1].items[0].snippet.keyword == L"reuse");
-  assert(emptyResults.sections[1].items[1].app.id == L"app:recent");
-  assert(emptyResults.sections[1].items[2].app.id == L"quicklink:docs");
+  assert(emptyResults.sections[1].items[0].Snippet().keyword == L"reuse");
+  assert(emptyResults.sections[1].items[1].App().id == L"app:recent");
+  assert(emptyResults.sections[1].items[2].App().id == L"quicklink:docs");
   assert(emptyResults.sections[2].title == L"Apps");
   assert(emptyResults.sections[2].items.size() == 1);
-  assert(emptyResults.sections[2].items[0].app.id == L"app:remaining");
+  assert(emptyResults.sections[2].items[0].App().id == L"app:remaining");
   assert(emptyResults.sections[3].title == L"More tools");
   assert(emptyResults.sections[3].items.size() == 1);
-  assert(emptyResults.sections[3].items[0].isCapability);
-  assert(emptyResults.sections[3].items[0].capability.stableId ==
+  assert(emptyResults.sections[3].items[0].IsCapability());
+  assert(emptyResults.sections[3].items[0].Capability().stableId ==
          L"empty:more-tools");
 
   const auto hasSection = [](const auto& results, const std::wstring& title) {
@@ -1418,13 +1524,15 @@ int main() {
       feathercast::core::PrepareSearchItem(commandSearchItem));
 
   feathercast::app::DisplayItem volumeControlCommand;
-  volumeControlCommand.isCommand = true;
-  volumeControlCommand.command = feathercast::app::CommandKind::VolumeControl;
-  volumeControlCommand.commandName = L"Volume Control";
+  {
+    auto& cmd = volumeControlCommand.MutableCommand();
+    cmd.command = feathercast::app::CommandKind::VolumeControl;
+    cmd.name = L"Volume Control";
+  }
   snapshot->pool.push_back(volumeControlCommand);
   feathercast::core::SearchItem volumeControlSearchItem;
   volumeControlSearchItem.id = L"cmd:volume-control";
-  volumeControlSearchItem.name = volumeControlCommand.commandName;
+  volumeControlSearchItem.name = volumeControlCommand.CommandName();
   volumeControlSearchItem.keywords = {L"adjust", L"output", L"volume",
                                       L"audio", L"speaker"};
   volumeControlSearchItem.source = L"command";
@@ -1433,9 +1541,11 @@ int main() {
       feathercast::core::PrepareSearchItem(volumeControlSearchItem));
 
   feathercast::app::DisplayItem muteCommand;
-  muteCommand.isCommand = true;
-  muteCommand.command = feathercast::app::CommandKind::MuteAudio;
-  muteCommand.commandName = L"Mute Audio";
+  {
+    auto& cmd = muteCommand.MutableCommand();
+    cmd.command = feathercast::app::CommandKind::MuteAudio;
+    cmd.name = L"Mute Audio";
+  }
   snapshot->pool.push_back(muteCommand);
   snapshot->searchItems.push_back(feathercast::core::PrepareSearchItem(
       feathercast::commands::BuildSearchItem(muteCommand, {})));
@@ -1444,7 +1554,7 @@ int main() {
   feathercast::core::SearchItem utilitySearchItem;
   utilitySearchItem.id = utility.Key();
   utilitySearchItem.name = utility.Name();
-  utilitySearchItem.keywords = utility.utility->keywords;
+  utilitySearchItem.keywords = utility.Utility().keywords;
   utilitySearchItem.source = L"utility";
   utilitySearchItem.kind = L"utility";
   snapshot->searchItems.push_back(
@@ -1468,31 +1578,45 @@ int main() {
             feathercast::core::PrepareSearchItem(searchable));
       };
   feathercast::app::DisplayItem updateApp;
-  updateApp.app.id = L"app:update-tool";
-  updateApp.app.name = L"Update Tool";
-  updateApp.app.source = L"shortcut";
+  {
+    auto& a = updateApp.MutableApp();
+    a.id = L"app:update-tool";
+    a.name = L"Update Tool";
+    a.source = L"shortcut";
+  }
   addSearchable(updateApp, L"app", L"shortcut");
   feathercast::app::DisplayItem storeApp;
-  storeApp.app.id = L"app:store-update-tool";
-  storeApp.app.name = L"Store Update Tool";
-  storeApp.app.source = L"appx";
-  storeApp.app.launchType = feathercast::app::LaunchType::AppsFolder;
+  {
+    auto& a = storeApp.MutableApp();
+    a.id = L"app:store-update-tool";
+    a.name = L"Store Update Tool";
+    a.source = L"appx";
+    a.launchType = feathercast::app::LaunchType::AppsFolder;
+  }
   addSearchable(storeApp, L"app", L"appx");
   feathercast::app::DisplayItem updateGame;
-  updateGame.app.id = L"game:update";
-  updateGame.app.name = L"Update Game";
-  updateGame.app.source = L"game";
-  updateGame.app.isGame = true;
+  {
+    auto& a = updateGame.MutableApp();
+    a.id = L"game:update";
+    a.name = L"Update Game";
+    a.source = L"game";
+    a.isGame = true;
+  }
   addSearchable(updateGame, L"game", L"game");
   feathercast::app::DisplayItem updateSetting;
-  updateSetting.app.id = L"windows-settings:update";
-  updateSetting.app.name = L"Windows Update";
-  updateSetting.app.source = L"windows-settings";
+  {
+    auto& a = updateSetting.MutableApp();
+    a.id = L"windows-settings:update";
+    a.name = L"Windows Update";
+    a.source = L"windows-settings";
+  }
   addSearchable(updateSetting, L"app", L"windows-settings");
   feathercast::app::DisplayItem updateCommand;
-  updateCommand.isCommand = true;
-  updateCommand.command = feathercast::app::CommandKind::VolumeUp;
-  updateCommand.commandName = L"Update Command";
+  {
+    auto& cmd = updateCommand.MutableCommand();
+    cmd.command = feathercast::app::CommandKind::VolumeUp;
+    cmd.name = L"Update Command";
+  }
   addSearchable(updateCommand, L"command", L"command");
 
   feathercast::app::QueryRequest typedRequest;
@@ -1520,13 +1644,13 @@ int main() {
   // Whole-phrase command prefixes are offered after strong app matches.
   assert(settingsSection == typedResults.sections.end());
   assert(std::any_of(typedResults.flatItems.begin(), typedResults.flatItems.end(),
-                      [](const auto& item) { return item.isCommand; }));
+                      [](const auto& item) { return item.IsCommand(); }));
   assert(std::any_of(appsSection->items.begin(), appsSection->items.end(),
                      [](const auto& item) {
-                       return item.app.id == L"app:store-update-tool";
+                       return item.App().id == L"app:store-update-tool";
                      }));
   assert(std::any_of(gamesSection->items.begin(), gamesSection->items.end(),
-                     [](const auto& item) { return item.app.isGame; }));
+                     [](const auto& item) { return item.App().isGame; }));
 
   typedRequest.query = L"automatic update che";
   const auto settingResults =
@@ -1539,7 +1663,7 @@ int main() {
   const auto nearCommandResults =
       feathercast::search_pipeline::ComputeResults(typedRequest);
   assert(std::any_of(nearCommandResults.flatItems.begin(), nearCommandResults.flatItems.end(),
-                     [](const auto& item) { return item.isCommand; }));
+                     [](const auto& item) { return item.IsCommand(); }));
 
   // Modern and advanced Windows settings use the same prefix and near-complete name,
   // keyword, and alias matching as FeatherCast features in general search.
@@ -1547,7 +1671,7 @@ int main() {
       std::make_shared<feathercast::app::SearchSnapshot>();
   for (const auto& entry : feathercast::system_settings::Catalog()) {
     feathercast::app::DisplayItem item;
-    item.app = entry;
+    item.MutableApp() = entry;
     feathercast::core::SearchItem searchable;
     searchable.id = item.Key();
     searchable.name = entry.name;
@@ -1571,7 +1695,7 @@ int main() {
     const auto results =
         feathercast::search_pipeline::ComputeResults(windowsSettingsRequest);
     return std::any_of(results.flatItems.begin(), results.flatItems.end(),
-                       [&](const auto& item) { return item.app.id == id; });
+                       [&](const auto& item) { return item.App().id == id; });
   };
   assert(findsWindowsSetting(L"disp", L"windows-settings:display"));
   assert(findsWindowsSetting(L"res", L"windows-settings:display"));
@@ -1593,37 +1717,40 @@ int main() {
   // Clipboard history content never shows up in the general search, only in
   // its own view and scope.
   feathercast::app::DisplayItem copiedText;
-  copiedText.isClipboard = true;
-  copiedText.clipboard.id = L"clip-42";
-  copiedText.clipboard.preview = L"update notes";
-  copiedText.clipboard.text = L"update notes";
+  {
+    auto& clip = copiedText.MutableClipboardPayload().entry;
+    clip.id = L"clip-42";
+    clip.preview = L"update notes";
+    clip.text = L"update notes";
+  }
   addSearchable(copiedText, L"clipboard", L"clipboard");
   typedRequest.query = L"update notes";
   const auto clipboardResults =
       feathercast::search_pipeline::ComputeResults(typedRequest);
   assert(std::none_of(clipboardResults.flatItems.begin(),
                       clipboardResults.flatItems.end(),
-                      [](const auto& item) { return item.isClipboard; }));
+                      [](const auto& item) { return item.IsClipboard(); }));
   typedRequest.scope = feathercast::search_scope::Scope::Clipboard;
   const auto clipboardScopeResults =
       feathercast::search_pipeline::ComputeResults(typedRequest);
   assert(std::any_of(clipboardScopeResults.flatItems.begin(),
                      clipboardScopeResults.flatItems.end(),
-                     [](const auto& item) { return item.isClipboard; }));
+                     [](const auto& item) { return item.IsClipboard(); }));
   typedRequest.scope = feathercast::search_scope::Scope::All;
 
   auto manyAppsSnapshot = std::make_shared<feathercast::app::SearchSnapshot>();
   for (int index = 0; index < 7; ++index) {
     feathercast::app::DisplayItem item;
-    item.app.id = L"app:launcher-" + std::to_wstring(index);
-    item.app.name = L"Launcher " + std::to_wstring(index);
-    item.app.source = L"shortcut";
+    auto& a = item.MutableApp();
+    a.id = L"app:launcher-" + std::to_wstring(index);
+    a.name = L"Launcher " + std::to_wstring(index);
+    a.source = L"shortcut";
     feathercast::core::SearchItem searchable;
-    searchable.id = item.app.id;
-    searchable.name = item.app.name;
+    searchable.id = a.id;
+    searchable.name = a.name;
     searchable.kind = L"app";
     searchable.source = L"shortcut";
-    manyAppsSnapshot->pool.push_back(item);
+    manyAppsSnapshot->pool.push_back(std::move(item));
     manyAppsSnapshot->searchItems.push_back(
         feathercast::core::PrepareSearchItem(searchable));
   }
@@ -1640,8 +1767,8 @@ int main() {
       [](const auto& section) { return section.title == L"Apps"; });
   assert(collapsedAppsSection != collapsedResults.sections.end());
   assert(collapsedAppsSection->items.size() == 6);
-  assert(collapsedAppsSection->items.back().isSectionExpander);
-  assert(collapsedAppsSection->items.back().hiddenResultCount == 2);
+  assert(collapsedAppsSection->items.back().IsSectionExpander());
+  assert(collapsedAppsSection->items.back().HiddenResultCount() == 2);
 
   collapsedRequest.expandedSections.insert(L"Apps");
   const auto expandedResults =
@@ -1651,16 +1778,18 @@ int main() {
       [](const auto& section) { return section.title == L"Apps"; });
   assert(expandedAppsSection != expandedResults.sections.end());
   assert(expandedAppsSection->items.size() == 7);
-  assert(!expandedAppsSection->items.back().isSectionExpander);
+  assert(!expandedAppsSection->items.back().IsSectionExpander());
 
   auto manyGamesSnapshot = std::make_shared<feathercast::app::SearchSnapshot>();
   for (int index = 0; index < 7; ++index) {
     feathercast::app::DisplayItem item;
-    item.app.id = L"game:launcher-" + std::to_wstring(index);
-    item.app.name = L"Launcher Game " + std::to_wstring(index);
-    item.app.source = L"game";
-    item.app.isGame = true;
-    manyGamesSnapshot->gameItems.push_back(item);
+    auto& a = item.MutableApp();
+    a.id = L"game:launcher-" + std::to_wstring(index);
+    a.name = L"Launcher Game " + std::to_wstring(index);
+    a.source = L"game";
+    a.isGame = true;
+    manyGamesSnapshot->gameItems.push_back(
+        manyGamesSnapshot->AddToPool(std::move(item)));
   }
   feathercast::app::QueryRequest gamesRequest;
   gamesRequest.empty = true;
@@ -1670,19 +1799,21 @@ int main() {
       feathercast::search_pipeline::ComputeResults(gamesRequest);
   assert(browseGames.sections.size() == 1);
   assert(browseGames.sections.front().items.size() == 6);
-  assert(browseGames.sections.front().items.back().isSectionExpander);
+  assert(browseGames.sections.front().items.back().IsSectionExpander());
   gamesRequest.expandedSections.insert(L"Games");
   const auto expandedGames =
       feathercast::search_pipeline::ComputeResults(gamesRequest);
   assert(expandedGames.sections.front().items.size() == 7);
-  assert(!expandedGames.sections.front().items.back().isSectionExpander);
+  assert(!expandedGames.sections.front().items.back().IsSectionExpander());
 
   auto noAppSnapshot =
       std::make_shared<feathercast::app::SearchSnapshot>();
   feathercast::app::DisplayItem onlyCommand;
-  onlyCommand.isCommand = true;
-  onlyCommand.command = feathercast::app::CommandKind::VolumeDown;
-  onlyCommand.commandName = L"Settings Command";
+  {
+    auto& cmd = onlyCommand.MutableCommand();
+    cmd.command = feathercast::app::CommandKind::VolumeDown;
+    cmd.name = L"Settings Command";
+  }
   feathercast::core::SearchItem onlyCommandSearch;
   onlyCommandSearch.id = onlyCommand.Key();
   onlyCommandSearch.name = onlyCommand.Name();
@@ -1699,7 +1830,7 @@ int main() {
       feathercast::search_pipeline::ComputeResults(noAppRequest);
   assert(!noAppResults.sections.empty());
   assert(noAppResults.sections.front().title == L"Best match");
-  assert(noAppResults.flatItems.front().isCommand);
+  assert(noAppResults.flatItems.front().IsCommand());
   assert(!hasSection(noAppResults, L"Apps"));
   assert(!hasSection(noAppResults, L"Games"));
 
@@ -1719,14 +1850,14 @@ int main() {
   assert(utilityResults.generation == request.generation);
   assert(!utilityResults.sections.empty());
   assert(utilityResults.sections.front().title == L"Utilities");
-  assert(utilityResults.flatItems.front().utility);
-  assert(utilityResults.flatItems.front().utility->value == L"23:59:58");
+  assert(utilityResults.flatItems.front().HasUtility());
+  assert(utilityResults.flatItems.front().Utility().value == L"23:59:58");
   assert(std::count_if(utilityResults.flatItems.begin(),
                        utilityResults.flatItems.end(), [](const auto& item) {
                          return item.Key() == L"utility:local-time";
                        }) == 1);
   const auto repeated = feathercast::search_pipeline::ComputeResults(request);
-  assert(repeated.flatItems.front().utility->value == L"23:59:58");
+  assert(repeated.flatItems.front().Utility().value == L"23:59:58");
 
   for (const auto& [query, expected] :
        std::vector<std::pair<std::wstring, std::wstring>>{
@@ -1736,64 +1867,64 @@ int main() {
        }) {
     request.query = query;
     const auto results = feathercast::search_pipeline::ComputeResults(request);
-    assert(!results.flatItems.empty() && results.flatItems.front().utility);
-    assert(results.flatItems.front().utility->value == expected);
+    assert(!results.flatItems.empty() && results.flatItems.front().HasUtility());
+    assert(results.flatItems.front().Utility().value == expected);
   }
 
   request.query = L"notepad";
   const auto appResults = feathercast::search_pipeline::ComputeResults(request);
   assert(std::count_if(appResults.flatItems.begin(), appResults.flatItems.end(),
                        [](const auto& item) {
-                         return item.app.id == L"app:notepad";
+                         return item.App().id == L"app:notepad";
                        }) == 1);
 
   request.query = L"volume up";
   const auto commandResults =
       feathercast::search_pipeline::ComputeResults(request);
   assert(!commandResults.flatItems.empty());
-  assert(commandResults.flatItems.front().isCommand);
-  assert(commandResults.flatItems.front().command ==
+  assert(commandResults.flatItems.front().IsCommand());
+  assert(commandResults.flatItems.front().CommandKindValue() ==
          feathercast::app::CommandKind::VolumeUp);
 
   request.query = L"increase volume";
   const auto increaseResults =
       feathercast::search_pipeline::ComputeResults(request);
   assert(!increaseResults.flatItems.empty());
-  assert(increaseResults.flatItems.front().command ==
+  assert(increaseResults.flatItems.front().CommandKindValue() ==
          feathercast::app::CommandKind::VolumeUp);
 
   request.query = L"volume control";
   const auto volumeControlResults =
       feathercast::search_pipeline::ComputeResults(request);
   assert(!volumeControlResults.flatItems.empty());
-  assert(volumeControlResults.flatItems.front().isCommand);
-  assert(volumeControlResults.flatItems.front().command ==
+  assert(volumeControlResults.flatItems.front().IsCommand());
+  assert(volumeControlResults.flatItems.front().CommandKindValue() ==
          feathercast::app::CommandKind::VolumeControl);
 
   request.query = L"adjust output";
   const auto adjustResults =
       feathercast::search_pipeline::ComputeResults(request);
   assert(!adjustResults.flatItems.empty());
-  assert(adjustResults.flatItems.front().command ==
+  assert(adjustResults.flatItems.front().CommandKindValue() ==
          feathercast::app::CommandKind::VolumeControl);
 
   request.query = L"unmute";
   const auto unmuteResults =
       feathercast::search_pipeline::ComputeResults(request);
   assert(!unmuteResults.flatItems.empty());
-  assert(unmuteResults.flatItems.front().command ==
+  assert(unmuteResults.flatItems.front().CommandKindValue() ==
          feathercast::app::CommandKind::MuteAudio);
 
   request.query = L"louder now";
   const auto rootAliasResults =
       feathercast::search_pipeline::ComputeResults(request);
   assert(!rootAliasResults.flatItems.empty());
-  assert(rootAliasResults.flatItems.front().commandStableId == L"volume-up");
+  assert(rootAliasResults.flatItems.front().CommandStableId() == L"volume-up");
   request.scope = feathercast::search_scope::Scope::Commands;
   const auto scopedAliasResults =
       feathercast::search_pipeline::ComputeResults(request);
   assert(!scopedAliasResults.flatItems.empty());
-  assert(scopedAliasResults.flatItems.front().commandStableId == L"volume-up");
+  assert(scopedAliasResults.flatItems.front().CommandStableId() == L"volume-up");
   request.scope = feathercast::search_scope::Scope::All;
 
   request.searchEngines = {
@@ -1804,9 +1935,9 @@ int main() {
       feathercast::search_pipeline::ComputeResults(request);
   const auto webResult = std::find_if(
       webResults.flatItems.begin(), webResults.flatItems.end(),
-      [](const auto& item) { return item.isWebSearch; });
+      [](const auto& item) { return item.IsWebSearch(); });
   assert(webResult != webResults.flatItems.end());
-  assert(webResult->webSearchUrl ==
+  assert(webResult->WebSearchUrl() ==
          L"https://example.com/search?q=overlay+crash");
 
   std::atomic<unsigned long long> newest{request.generation + 1};
@@ -1815,7 +1946,7 @@ int main() {
   const auto staleResults = feathercast::search_pipeline::ComputeResults(request);
   assert(std::none_of(staleResults.flatItems.begin(), staleResults.flatItems.end(),
                       [](const auto& item) {
-                        return item.app.id == L"app:notepad";
+                        return item.App().id == L"app:notepad";
                       }));
 
   return 0;

@@ -196,6 +196,94 @@ int main() {
   assert(invalid.status == feathercast::snippets_io::LoadStatus::Invalid);
   assert(!invalid.Writable());
 
+  // Cross-type library validation & diacritic/whitespace normalization checks.
+  {
+    using feathercast::library::KeywordUsedByAutomation;
+    using feathercast::library::ValidateAutomationItem;
+    using feathercast::library::ValidateCommandShortcut;
+
+    const auto scriptPath = root / L"deploy.ps1";
+    {
+      std::ofstream scriptFile(scriptPath, std::ios::binary | std::ios::trunc);
+      scriptFile << "Write-Output 'ok'\n";
+    }
+    const std::vector<Quicklink> scripts = {
+        {L"caf\u00e9  run", L"Deploy", scriptPath.wstring()},
+    };
+    const std::vector<Quicklink> workspaces = {
+        {L"work", L"Workspace", L"https://example.com"},
+    };
+    // KeywordUsedByAutomation folds diacritics and repeated whitespace.
+    assert(KeywordUsedByAutomation(L"cafe run", scripts, workspaces));
+    assert(KeywordUsedByAutomation(L"  CAF\u00c9   RUN ", scripts, workspaces));
+    assert(KeywordUsedByAutomation(L"WORK", scripts, workspaces));
+    assert(!KeywordUsedByAutomation(L"other", scripts, workspaces));
+
+    // ValidateAutomationItem catches intra-kind and cross-kind collisions,
+    // including diacritic/space collisions against snippets.
+    std::vector<Snippet> unicodeSnippets = snippets;
+    unicodeSnippets.push_back({L"r\u00e9sum\u00e9  note", L"Resume", L"text"});
+    assert(ValidateAutomationItem(
+        {L"resume note", L"DupSnippet", L"https://example.com"}, false,
+        workspaces, scripts, quicklinks, aliases, commandAliases,
+        unicodeSnippets));
+    assert(ValidateAutomationItem(
+        {L"cafe run", L"DupScript", L"https://example.com"}, false,
+        workspaces, scripts, quicklinks, aliases, commandAliases,
+        unicodeSnippets));
+    assert(ValidateAutomationItem(
+        {L"docs", L"DupQuicklink", L"https://example.com"}, false,
+        workspaces, scripts, quicklinks, aliases, commandAliases,
+        unicodeSnippets));
+    assert(ValidateAutomationItem(
+        {L"code", L"DupAppAlias", L"https://example.com"}, false,
+        workspaces, scripts, quicklinks, aliases, commandAliases,
+        unicodeSnippets));
+    assert(ValidateAutomationItem(
+        {L"prefs", L"DupCmdAlias", L"https://example.com"}, false,
+        workspaces, scripts, quicklinks, aliases, commandAliases,
+        unicodeSnippets));
+    assert(!ValidateAutomationItem(
+        {L"fresh", L"Fresh Workspace", L"https://example.com"}, false,
+        workspaces, scripts, quicklinks, aliases, commandAliases,
+        unicodeSnippets));
+    // Editing an existing workspace at its own index does not self-collide.
+    assert(!ValidateAutomationItem(
+        workspaces[0], false, workspaces, scripts, quicklinks, aliases,
+        commandAliases, unicodeSnippets, 0));
+
+    // Command aliases must also check scripts and workspaces when merged.
+    auto allLaunchItems = quicklinks;
+    allLaunchItems.insert(allLaunchItems.end(), scripts.begin(), scripts.end());
+    allLaunchItems.insert(allLaunchItems.end(), workspaces.begin(),
+                          workspaces.end());
+    assert(ValidateCommandAlias(
+        {L"new-cmd", L"New Cmd", L"cafe run"}, commandAliases, aliases,
+        unicodeSnippets, allLaunchItems));
+    assert(ValidateCommandAlias(
+        {L"new-cmd", L"New Cmd", L"work"}, commandAliases, aliases,
+        unicodeSnippets, allLaunchItems));
+
+    // Command shortcuts detect duplicate commands, duplicate chords (including
+    // synonym spellings), and reserved global shortcuts.
+    const std::vector<CommandAlias> existingShortcuts = {
+        {L"settings", L"Settings", L"Control+Alt+S"},
+    };
+    const std::vector<std::wstring> reserved = {L"Alt+Space", L"Control+Shift+1"};
+    assert(ValidateCommandShortcut(
+        {L"settings", L"Settings", L"Ctrl+Alt+P"}, existingShortcuts, reserved));
+    assert(!ValidateCommandShortcut(
+        {L"settings", L"Settings", L"Ctrl+Alt+P"}, existingShortcuts, reserved, 0));
+    assert(ValidateCommandShortcut(
+        {L"volume-up", L"Volume Up", L"Ctrl+Alt+S"}, existingShortcuts, reserved));
+    assert(ValidateCommandShortcut(
+        {L"volume-up", L"Volume Up", L"Alt+Space"}, existingShortcuts, reserved));
+    assert(ValidateCommandShortcut(
+        {L"volume-up", L"Volume Up", L"Ctrl+Shift+1"}, existingShortcuts, reserved));
+    assert(!ValidateCommandShortcut(
+        {L"volume-up", L"Volume Up", L"Ctrl+Alt+U"}, existingShortcuts, reserved));
+  }
+
   std::filesystem::remove_all(root, ec);
   return 0;
 }

@@ -148,9 +148,11 @@ SaveResult Save(const std::filesystem::path& path,
   }
 
   std::error_code ec;
-  std::filesystem::create_directories(path.parent_path(), ec);
-  if (ec) {
-    return {false, expected, L"Could not create the snippets directory."};
+  if (const auto parent = path.parent_path(); !parent.empty()) {
+    std::filesystem::create_directories(parent, ec);
+    if (ec) {
+      return {false, expected, L"Could not create the snippets directory."};
+    }
   }
   using filesystem_semantics::ReplaceStatus;
   const std::string serialized = Serialize(snippets);

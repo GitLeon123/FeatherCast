@@ -33,6 +33,11 @@ int main() {
   }
   constrained.ObserveUiTurn(1'000, 500, 0);
   assert(constrained.Tier() == QualityTier::Reduced);
+  // Constrained hardware must remain capped at Reduced despite calm UI turns.
+  for (int sample = 0; sample < 120; ++sample) {
+    constrained.ObserveUiTurn(1'000, 500, 0);
+    assert(constrained.Tier() == QualityTier::Reduced);
+  }
 
   PerformanceGovernor warp;
   warp.Initialize({8, 16ULL * 1024ULL * 1024ULL * 1024ULL, false});
@@ -41,6 +46,25 @@ int main() {
   assert(warp.Policy().searchWorkers == 1);
   assert(!warp.Policy().allowBlurDuringMotion);
   assert(warp.Policy().allowRichPreview);
+  for (int sample = 0; sample < 120; ++sample) {
+    warp.ObserveUiTurn(1'000, 500, 0);
+    assert(warp.Tier() == QualityTier::Reduced);
+  }
+
+  PerformanceGovernor warpInit;
+  warpInit.Initialize({8, 16ULL * 1024ULL * 1024ULL * 1024ULL, true});
+  assert(warpInit.IsLowEnd());
+  assert(warpInit.Tier() == QualityTier::Reduced);
+  warpInit.ObserveUiTurn(40'000, 0, 0);
+  assert(warpInit.Tier() == QualityTier::Critical);
+  for (int sample = 0; sample < 30; ++sample) {
+    warpInit.ObserveUiTurn(1'000, 500, 0);
+  }
+  assert(warpInit.Tier() == QualityTier::Reduced);
+  for (int sample = 0; sample < 120; ++sample) {
+    warpInit.ObserveUiTurn(1'000, 500, 0);
+    assert(warpInit.Tier() == QualityTier::Reduced);
+  }
 
   PerformanceGovernor desktop;
   desktop.Initialize({8, 16ULL * 1024ULL * 1024ULL * 1024ULL, false});

@@ -279,6 +279,20 @@ int main() {
     assert(shows(L"sin(180)", L"0"));
     assert(shows(L"cos(90)", L"0"));
     assert(shows(L"sin(-90)", L"-1"));
+    assert(shows(L"sin(360)", L"0"));
+    assert(shows(L"sin(-360)", L"0"));
+    assert(shows(L"tan(180)", L"0"));
+    // Tiny negative angles must not snap to exact 0 when adding 360.0.
+    const auto tinyPos = TryEvaluate(L"sin(1e-14)");
+    const auto tinyNeg = TryEvaluate(L"sin(-1e-14)");
+    assert(tinyPos && tinyNeg && tinyNeg->display != L"0");
+    assert(tinyNeg->value < 0.0 && std::fabs(tinyNeg->value + tinyPos->value) < 1e-28);
+    // Intermediate +/-/*/ overflow to infinity must fail cleanly rather than
+    // turning a later division into 0.
+    assert(!TryEvaluate(L"1e300 / (1e308 * 2)"));
+    assert(!TryEvaluate(L"1e300 / (1e308 + 1e308)"));
+    assert(!TryEvaluate(L"1e300 / (-1e308 - 1e308)"));
+    assert(!TryEvaluate(L"1e300 / (1e308 / 1e-10)"));
 
     // More functions, with domain checks.
     assert(shows(L"abs(-3)", L"3"));
@@ -469,6 +483,26 @@ int main() {
     assert(connectorCode && std::fabs(connectorCode->value - 0.5) < 0.001);
     const auto capitalTry = TryConvert(L"10 TRY to EUR", wordRates);
     assert(capitalTry && std::fabs(capitalTry->value - 10.0 / 60.0) < 0.001);
+
+    // Currency-first queries with glued -> or > work just like =.
+    const auto symbolArrow = TryConvert(L"$5->\u20AC", rates);
+    assert(symbolArrow && std::fabs(symbolArrow->value - 2.5) < 0.001);
+    const auto codeArrow = TryConvert(L"USD 5->EUR", rates);
+    assert(codeArrow && std::fabs(codeArrow->value - 2.5) < 0.001);
+    const auto codeGreater = TryConvert(L"USD 5>GBP", rates);
+    assert(codeGreater && std::fabs(codeGreater->value - 4.0) < 0.001);
+
+    // Extra tokens are rejected instead of being silently discarded.
+    assert(!TryConvert(L"100 m per s to min"));
+    assert(!TryConvert(L"10 km to mi per hour"));
+    assert(!TryConvert(L"10 foo km to mi bar"));
+
+    // Currency conversion rejects overflow and non-positive target rates.
+    const std::map<std::wstring, double> badRates = {
+        {L"USD", 1.0}, {L"JPY", 150.0}, {L"ZERO", 0.0}, {L"NEG", -2.0}};
+    assert(!TryConvert(L"1e308 USD to JPY", badRates));
+    assert(!TryConvert(L"10 USD to ZERO", badRates));
+    assert(!TryConvert(L"10 USD to NEG", badRates));
   }
 
   {
@@ -479,6 +513,12 @@ int main() {
     assert(!IsNewerVersion(L"0.3.0", L"v0.2.9"));
     assert(feathercast::updater::ParseVersion(L"2147483647.0"));
     assert(!feathercast::updater::ParseVersion(L"2147483648.0"));
+    assert(!feathercast::updater::ParseVersion(L"1.2.3."));
+    assert(!feathercast::updater::ParseVersion(L"1.2."));
+    assert(!feathercast::updater::ParseVersion(L"1."));
+    assert(!feathercast::updater::ParseVersion(L".1.2"));
+    assert(!feathercast::updater::ParseVersion(L"1..2"));
+    assert(!feathercast::updater::ParseVersion(L"1.2.3.4"));
 
     const auto release = ParseGitHubReleaseJson(
         "{\"tag_name\":\"v0.3.0\",\"name\":\"FeatherCast 0.3.0\",\"html_url\":\"https://github.com/GenericLeon0/FeatherCast/releases/tag/v0.3.0\","
@@ -487,11 +527,40 @@ int main() {
         "{\"name\":\"FeatherCast-0.3.0-win64.exe.sha256\",\"browser_download_url\":\"https://example.test/FeatherCast-0.3.0-win64.exe.sha256\"}"
         "]}");
     assert(release);
+    assert(release->htmlUrl == L"https://github.com/GenericLeon0/FeatherCast/releases/tag/v0.3.0");
     assert(IsEligibleRelease(*release, L"0.2.0"));
     const auto installer = SelectInstallerAsset(*release);
     assert(installer && installer->name == L"FeatherCast-0.3.0-win64.exe");
     const auto hash = SelectSha256Asset(*release, *installer);
     assert(hash && hash->name == L"FeatherCast-0.3.0-win64.exe.sha256");
+
+    // Nested objects (author, uploader) must not shadow top-level or asset
+    // fields, \uXXXX escapes decode, and non-HTTPS URLs are rejected.
+    const auto nestedRelease = ParseGitHubReleaseJson(
+        "{\"author\":{\"name\":\"Wrong Author\",\"html_url\":\"https://evil.test/author\",\"draft\":true},"
+        "\"tag_name\":\"v0.5.0\",\"name\":\"Caf\\u00e9 0.5.0\","
+        "\"html_url\":\"https://github.com/GenericLeon0/FeatherCast/releases/tag/v0.5.0\","
+        "\"draft\":false,\"prerelease\":false,\"assets\":["
+        "{\"uploader\":{\"name\":\"Wrong Uploader\",\"browser_download_url\":\"https://evil.test/u\"},"
+        "\"name\":\"FeatherCast-0.5.0-win64.exe\",\"browser_download_url\":\"https://example.test/ok.exe\"},"
+        "{\"name\":\"insecure.exe\",\"browser_download_url\":\"http://example.test/insecure.exe\"}"
+        "]}");
+    assert(nestedRelease);
+    assert(nestedRelease->name == L"Caf\u00e9 0.5.0");
+    assert(nestedRelease->htmlUrl == L"https://github.com/GenericLeon0/FeatherCast/releases/tag/v0.5.0");
+    assert(!nestedRelease->draft);
+    assert(nestedRelease->assets.size() == 1);
+    assert(nestedRelease->assets.front().name == L"FeatherCast-0.5.0-win64.exe");
+    assert(nestedRelease->assets.front().browserDownloadUrl == L"https://example.test/ok.exe");
+
+    for (const char* unsafeUrl :
+         {"http://github.com/x", "file:///C:/Windows/System32/calc.exe",
+          "javascript:alert(1)", "https://", "https://example.com/a b"}) {
+      const auto unsafeRelease = ParseGitHubReleaseJson(
+          std::string("{\"tag_name\":\"v0.5.0\",\"html_url\":\"") + unsafeUrl +
+          "\",\"assets\":[]}");
+      assert(unsafeRelease && unsafeRelease->htmlUrl.empty());
+    }
 
     const auto prerelease = ParseGitHubReleaseJson(
         "{\"tag_name\":\"v0.4.0\",\"draft\":false,\"prerelease\":true,\"assets\":[]}");
@@ -536,7 +605,21 @@ int main() {
                L"C:\\Program Files\\FeatherCast\\") ==
            L"\"C:\\Program Files\\FeatherCast\\\\\"");
     assert(feathercast::updater::NsisInstallDirectoryArgument(installedRoot) ==
-           L"/D=\"" + installedRoot.wstring() + L"\"");
+           L"/D=" + installedRoot.wstring());
+    assert(feathercast::updater::NsisInstallDirectoryArgument(
+               L"C:\\Program Files\\FeatherCast\\") ==
+           L"/D=C:\\Program Files\\FeatherCast");
+    assert(feathercast::updater::NsisInstallDirectoryArgument(L"C:\\") ==
+           L"/D=C:\\");
+    assert(feathercast::updater::NsisInstallDirectoryArgument(
+               L"C:\\Bad\"Path\\FeatherCast")
+               .empty());
+    assert(feathercast::updater::NsisInstallDirectoryArgument(
+               L"C:\\Bad\nPath\\FeatherCast")
+               .empty());
+    assert(feathercast::updater::NsisInstallDirectoryArgument(
+               L"C:\\Bad\rPath\\FeatherCast")
+               .empty());
     WriteUtf8(tempRoot / L"hash.txt", "abc");
     assert(VerifyFileSha256(tempRoot / L"hash.txt",
                             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
@@ -666,6 +749,12 @@ int main() {
     assert(ParseSnippetsDocument("{\"snippets\":{}}").status ==
            ParseStatus::InvalidDocument);
     assert(ParseSnippetsDocument("[]").status == ParseStatus::InvalidDocument);
+    // Invalid UTF-8 (e.g. Windows-1252 ANSI bytes) must reject the document so
+    // a later save never overwrites the file with U+FFFD replacement chars.
+    assert(ParseSnippetsDocument(
+               "{\"snippets\":[{\"keyword\":\"k\",\"name\":\"Greeting\","
+               "\"text\":\"Gr\xFC\xDF" "e\"}]}")
+               .status == ParseStatus::InvalidDocument);
   }
 
   {
@@ -943,6 +1032,32 @@ int main() {
     }
     const auto dotCom = feathercast::run_command::Classify(L">example.com");
     assert(dotCom && dotCom->kind == feathercast::run_command::Kind::OpenTarget);
+
+    // Relative paths, dot-only runs, malformed hosts, and non-numeric ports
+    // must stay ShellCommand rather than becoming https:// URLs.
+    for (const wchar_t* notUrl : {L">./build.ps1", L">../script.bat", L">...",
+                                  L">.5", L">a..b", L">foo.bar:notaport",
+                                  L">foo.bar:0", L">foo.bar:65536",
+                                  L">256.0.0.1", L">1.2.3", L">-bad.com",
+                                  L">bad-.com"}) {
+      assert(!feathercast::run_command::LooksLikeBareUrl(std::wstring_view(notUrl).substr(1)));
+      const auto cmd = feathercast::run_command::Classify(notUrl);
+      assert(cmd && cmd->kind == feathercast::run_command::Kind::ShellCommand);
+    }
+    // Valid IPv4 and numeric ports remain OpenTarget.
+    for (const wchar_t* validUrl : {L">127.0.0.1", L">192.168.1.1:8080/status",
+                                    L">localhost:3000", L">example.com:443/path"}) {
+      const auto cmd = feathercast::run_command::Classify(validUrl);
+      assert(cmd && cmd->kind == feathercast::run_command::Kind::OpenTarget);
+      assert(cmd->target.starts_with(L"https://"));
+    }
+    // Quoted shell commands keep their outer quotes intact for cmd /s.
+    const auto quotedExe = feathercast::run_command::Classify(L">\"my tool.exe\"");
+    assert(quotedExe && quotedExe->kind == feathercast::run_command::Kind::ShellCommand);
+    assert(quotedExe->input == L"\"my tool.exe\"");
+    // UNC paths skip synchronous fs::exists() and fall through cleanly.
+    const auto unc = feathercast::run_command::Classify(L">\\\\nonexistent-feathercast-unc\\share");
+    assert(unc && unc->kind == feathercast::run_command::Kind::ShellCommand);
   }
 
   {
@@ -977,6 +1092,30 @@ int main() {
 
     const auto fire = feathercast::emoji::SearchEmoji(L"fire", 5);
     assert(!fire.empty());
+
+    // Non-ASCII labels must fold cleanly without split-word keyword fragments.
+    auto findEmojiByLabel = [&](std::wstring_view label) -> const feathercast::symbols::Symbol* {
+      for (const auto& entry : feathercast::emoji::AllEmoji()) {
+        if (entry.label == label) return &entry;
+      }
+      return nullptr;
+    };
+    const auto* reunion = findEmojiByLabel(L"flag: R\u00e9union");
+    assert(reunion);
+    assert(std::find(reunion->keywords.begin(), reunion->keywords.end(), L"union") ==
+           reunion->keywords.end());
+    const auto* pinata = findEmojiByLabel(L"pi\u00f1ata");
+    assert(pinata);
+    assert(std::find(pinata->keywords.begin(), pinata->keywords.end(), L"ata") ==
+           pinata->keywords.end());
+    const auto* turkiye = findEmojiByLabel(L"flag: T\u00fcrkiye");
+    assert(turkiye);
+    assert(std::find(turkiye->keywords.begin(), turkiye->keywords.end(), L"rkiye") ==
+           turkiye->keywords.end());
+    assert(!feathercast::emoji::SearchEmoji(L"reunion", 5).empty());
+    assert(!feathercast::emoji::SearchEmoji(L"pinata", 5).empty());
+    assert(!feathercast::emoji::SearchEmoji(L"turkiye", 5).empty());
+    assert(!feathercast::emoji::SearchEmoji(L"curacao", 5).empty());
   }
 
   SearchItem terminal;
@@ -1408,6 +1547,7 @@ int main() {
     // decomposes into two or three jamo. Positions found in the normalized
     // text must still line up with the case-preserved text that decides word
     // boundaries.
+    using feathercast::core::BoundaryText;
     using feathercast::core::MatchPreparedText;
     using feathercast::core::Normalize;
     using feathercast::core::PrepareField;
@@ -1416,11 +1556,15 @@ int main() {
     assert(Normalize(syllables).size() > syllables.size());
 
     const auto spaced = PrepareField(syllables + L" Docs", 1.0, SearchFieldKind::Name);
-    assert(spaced.raw.size() == spaced.normalized.size());
+    assert(BoundaryText(syllables + L" Docs", spaced.normalized).size() ==
+           spaced.normalized.size());
+    assert(spaced.BoundaryBeforeIndex(spaced.normalized.find(L"docs")));
     assert(MatchPreparedText(L"docs", spaced).matchClass == MatchClass::NameBoundary);
 
     const auto camel = PrepareField(syllables + L"FooBar", 1.0, SearchFieldKind::Name);
-    assert(camel.raw.size() == camel.normalized.size());
+    assert(BoundaryText(syllables + L"FooBar", camel.normalized).size() ==
+           camel.normalized.size());
+    assert(camel.BoundaryBeforeIndex(camel.normalized.find(L"bar")));
     assert(MatchPreparedText(L"bar", camel).matchClass == MatchClass::NameBoundary);
     // Inside a word there is no boundary, and the match ends at the text end.
     assert(MatchPreparedText(L"oba", camel).matchClass == MatchClass::General);
@@ -1437,7 +1581,9 @@ int main() {
 
     // Accents that fold away keep the lengths equal.
     const auto accented = PrepareField(L"Caf\u00E9Bar", 1.0, SearchFieldKind::Name);
-    assert(accented.raw.size() == accented.normalized.size());
+    assert(BoundaryText(L"Caf\u00E9Bar", accented.normalized).size() ==
+           accented.normalized.size());
+    assert(accented.BoundaryBeforeIndex(accented.normalized.find(L"bar")));
     assert(MatchPreparedText(L"bar", accented).matchClass == MatchClass::NameBoundary);
   }
 
@@ -1519,6 +1665,30 @@ int main() {
            underflow->array[0].number == 0.0);
     const auto large = Parse("1.7e308");
     assert(large && std::isfinite(large->number));
+
+    // Strict RFC 8259 number grammar and UTF-8 validation in both Parse and Validate.
+    using feathercast::json::Validate;
+    static_assert(sizeof(Value) <= sizeof(std::string) + 8);
+    for (const char* invalidJson :
+         {"01", "-01", ".5", "-.5", "1.", "-0.", "+1", "1e", "1e+", "1e-",
+          R"({"a": 01})", R"({"b": .5})", R"({"c": 1.})",
+          "\"Gr\xFC\xDF" "e\"", "\"\xC0\xAF\"", "\"\xED\xA0\x80\""}) {
+      assert(!Parse(invalidJson));
+      assert(!Validate(invalidJson));
+    }
+    for (const char* validJson :
+         {"0", "-0", "0.5", "-0.5", "0e5", "[1e-400]", R"({"ok":true})"}) {
+      assert(Parse(validJson));
+      assert(Validate(validJson));
+    }
+    // Value copy/move semantics across tagged union states.
+    const Value copiedDoc = *doc;
+    assert(copiedDoc.type == Value::Type::Object && copiedDoc.Find("a")->array.size() == 3);
+    Value movedDoc = copiedDoc;
+    Value assigned;
+    assigned = std::move(movedDoc);
+    assert(assigned.type == Value::Type::Object &&
+           assigned.Find("b")->Find("c")->boolean);
 
     // ToInteger accepts exactly the values the target type can hold. 2^63 and
     // 2^31 are the first values past the signed maxima, but static_cast of
@@ -1748,28 +1918,79 @@ int main() {
     namespace app = feathercast::app;
 
     app::DisplayItem command;
-    command.isCommand = true;
-    command.command = app::CommandKind::Settings;
-    command.commandStableId = L"Settings";
+    {
+      auto& cmd = command.MutableCommand();
+      cmd.command = app::CommandKind::Settings;
+      cmd.stableId = L"Settings";
+    }
     assert(command.InvocationKey() == L"command:settings");
     assert(command.Key() ==
-           L"cmd:" + std::to_wstring(static_cast<int>(command.command)));
+           L"cmd:" + std::to_wstring(static_cast<int>(command.CommandKindValue())));
 
     app::DisplayItem snippetItem;
-    snippetItem.isSnippet = true;
-    snippetItem.snippet.keyword = L"R\u00e9sum\u00e9";
+    snippetItem.MutableSnippetPayload().snippet.keyword = L"R\u00e9sum\u00e9";
     assert(snippetItem.InvocationKey() == L"snippet:resume");
     assert(snippetItem.Key() == L"snippet:R\u00e9sum\u00e9");
 
     app::DisplayItem quicklink;
-    quicklink.app.id = L"quicklink:D\u00f3cs";
-    quicklink.app.source = L"quicklink";
+    quicklink.MutableApp().id = L"quicklink:D\u00f3cs";
+    quicklink.MutableApp().source = L"quicklink";
     assert(quicklink.InvocationKey() == L"quicklink:docs");
     assert(quicklink.Key() == L"quicklink:D\u00f3cs");
 
     app::DisplayItem appItem;
-    appItem.app.id = L"app:Case-Sensitive-Identity";
+    appItem.MutableApp().id = L"app:Case-Sensitive-Identity";
     assert(appItem.InvocationKey() == appItem.Key());
+
+    // Compact PreparedField boundary bitset parity for short (<=64), overflow
+    // (>64 and >128), and non-ASCII strings + sparse lowerNameOverride.
+    {
+      using feathercast::core::BoundaryBefore;
+      using feathercast::core::BoundaryText;
+      using feathercast::core::PrepareField;
+      using feathercast::core::SearchFieldKind;
+      const std::wstring longCamel =
+          L"prefix_word_segment_0123456789_0123456789_0123456789_alphaBetaGamma"
+          L"_0123456789_0123456789_deltaEpsilonZeta";
+      const auto preparedField =
+          PrepareField(longCamel, 1.0, SearchFieldKind::Name);
+      const std::wstring expectedRaw =
+          BoundaryText(longCamel, preparedField.normalized);
+      assert(expectedRaw.size() == preparedField.normalized.size());
+      assert(expectedRaw.size() > 100);
+      for (std::size_t idx = 0; idx < expectedRaw.size(); ++idx) {
+        assert(preparedField.BoundaryBeforeIndex(idx) ==
+               BoundaryBefore(expectedRaw, idx));
+      }
+
+      const std::wstring accentedCamel = L"  Caf\u00e9Menu   ItemTwo  ";
+      const auto accentedField =
+          PrepareField(accentedCamel, 1.0, SearchFieldKind::Name);
+      const std::wstring accentedRaw =
+          BoundaryText(accentedCamel, accentedField.normalized);
+      for (std::size_t idx = 0; idx < accentedRaw.size(); ++idx) {
+        assert(accentedField.BoundaryBeforeIndex(idx) ==
+               BoundaryBefore(accentedRaw, idx));
+      }
+
+      SearchItem asciiItem;
+      asciiItem.id = L"ascii";
+      asciiItem.name = L"Visual Studio Code";
+      asciiItem.aliases = {L"vsc"};
+      const auto preparedAscii = PrepareSearchItem(asciiItem);
+      assert(preparedAscii.NormalizedName() == L"visual studio code");
+      assert(preparedAscii.lowerNameOverride.empty());
+      assert(preparedAscii.LowerName() == L"visual studio code");
+      assert(preparedAscii.HasExactAlias(L"vsc"));
+      assert(!preparedAscii.HasExactAlias(L"other"));
+
+      SearchItem accentedItem;
+      accentedItem.id = L"accented";
+      accentedItem.name = L"Caf\u00e9";
+      const auto preparedAccented = PrepareSearchItem(accentedItem);
+      assert(preparedAccented.NormalizedName() == L"cafe");
+      assert(preparedAccented.LowerName() == L"caf\u00e9");
+    }
 
     app::AliasTarget target{L"settings", L"command:settings", L"prefs"};
     app::ActionTarget actionTarget = target;

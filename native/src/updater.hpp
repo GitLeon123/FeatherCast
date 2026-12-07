@@ -1,6 +1,7 @@
 ﻿#pragma once
 
 #include "extension_protocol.hpp"
+#include "json.hpp"
 
 #include <windows.h>
 #include <softpub.h>
@@ -67,22 +68,66 @@ inline bool EndsWithInsensitive(const std::wstring& value, const std::wstring& s
          lowerValue.compare(lowerValue.size() - lowerSuffix.size(), lowerSuffix.size(), lowerSuffix) == 0;
 }
 
-inline std::optional<Version> ParseVersion(std::wstring value) {
-  value = TrimWide(std::move(value));
-  if (!value.empty() && (value.front() == L'v' || value.front() == L'V')) value.erase(value.begin());
-  if (value.empty()) return std::nullopt;
+inline std::optional<std::wstring> Utf8ToWideStrict(std::string_view utf8) {
+  if (utf8.empty()) return std::wstring{};
+  if (utf8.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
+    return std::nullopt;
+  }
+  const int needed = MultiByteToWideChar(
+      CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(),
+      static_cast<int>(utf8.size()), nullptr, 0);
+  if (needed <= 0) return std::nullopt;
+  std::wstring wide(static_cast<std::size_t>(needed), L'\0');
+  if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(),
+                          static_cast<int>(utf8.size()), wide.data(),
+                          needed) != needed) {
+    return std::nullopt;
+  }
+  return wide;
+}
+
+inline bool IsHttpsUrl(std::string_view url) {
+  if (url.size() <= 8) return false;
+  auto lowerAscii = [](char ch) -> char {
+    return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
+  };
+  if (lowerAscii(url[0]) != 'h' || lowerAscii(url[1]) != 't' ||
+      lowerAscii(url[2]) != 't' || lowerAscii(url[3]) != 'p' ||
+      lowerAscii(url[4]) != 's' || url[5] != ':' || url[6] != '/' ||
+      url[7] != '/') {
+    return false;
+  }
+  const unsigned char hostFirst = static_cast<unsigned char>(url[8]);
+  if (hostFirst <= 0x20 || hostFirst == 0x7F || hostFirst == '/' ||
+      hostFirst == '?' || hostFirst == '#' || hostFirst == '@') {
+    return false;
+  }
+  for (const char ch : url) {
+    const unsigned char byte = static_cast<unsigned char>(ch);
+    if (byte <= 0x20 || byte == 0x7F) return false;
+  }
+  return true;
+}
+
+inline std::optional<Version> ParseVersion(std::wstring_view value) {
+  while (!value.empty() && std::iswspace(value.front()) != 0) value.remove_prefix(1);
+  while (!value.empty() && std::iswspace(value.back()) != 0) value.remove_suffix(1);
+  if (!value.empty() && (value.front() == L'v' || value.front() == L'V')) {
+    value.remove_prefix(1);
+  }
+  if (value.empty() || value.back() == L'.') return std::nullopt;
 
   Version version;
   size_t part = 0;
   size_t start = 0;
-  while (start <= value.size() && part < version.parts.size()) {
+  while (start < value.size() && part < version.parts.size()) {
     const size_t dot = value.find(L'.', start);
-    const size_t end = dot == std::wstring::npos ? value.size() : dot;
+    const size_t end = dot == std::wstring_view::npos ? value.size() : dot;
     if (end == start) return std::nullopt;
 
     int parsed = 0;
     for (size_t i = start; i < end; ++i) {
-      if (!std::iswdigit(value[i])) return std::nullopt;
+      if (value[i] < L'0' || value[i] > L'9') return std::nullopt;
       const int digit = static_cast<int>(value[i] - L'0');
       // Tags come from the network; an oversized part must not overflow.
       if (parsed > (std::numeric_limits<int>::max() - digit) / 10) return std::nullopt;
@@ -90,15 +135,15 @@ inline std::optional<Version> ParseVersion(std::wstring value) {
     }
     version.parts[part++] = parsed;
 
-    if (dot == std::wstring::npos) {
+    if (dot == std::wstring_view::npos) {
       start = value.size();
       break;
     }
+    if (part == version.parts.size()) return std::nullopt;
     start = dot + 1;
   }
 
-  if (part == 0) return std::nullopt;
-  if (start < value.size()) return std::nullopt;
+  if (part == 0 || start < value.size()) return std::nullopt;
   return version;
 }
 
@@ -187,26 +232,76 @@ inline std::wstring QuoteWindowsCommandLineArgument(std::wstring_view value) {
 
 inline std::wstring NsisInstallDirectoryArgument(
     const std::filesystem::path& installRoot) {
-  return L"/D=" + QuoteWindowsCommandLineArgument(installRoot.wstring());
+  std::wstring path = installRoot.wstring();
+  if (path.empty() || path.find_first_of(L"\"\r\n") != std::wstring::npos) {
+    return L"";
+  }
+  // NSIS takes everything after /D= literally without quotes; trim non-root
+  // trailing separators so /D= points cleanly at the directory.
+  while (path.size() > 1 && (path.back() == L'\\' || path.back() == L'/')) {
+    if (path.size() == 3 && path[1] == L':') break;
+    path.pop_back();
+  }
+  return L"/D=" + path;
 }
 
-inline std::optional<ReleaseInfo> ParseGitHubReleaseJson(const std::string& json) {
-  auto tagName = feathercast::extensions::JsonString(json, "tag_name");
+inline std::optional<ReleaseInfo> ParseGitHubReleaseJson(std::string_view jsonText) {
+  const auto root = feathercast::json::Parse(jsonText);
+  if (!root || root->type != feathercast::json::Value::Type::Object) {
+    return std::nullopt;
+  }
+
+  const auto* tagMember = root->Find("tag_name");
+  if (!tagMember || tagMember->type != feathercast::json::Value::Type::String ||
+      tagMember->str.empty()) {
+    return std::nullopt;
+  }
+  auto tagName = Utf8ToWideStrict(tagMember->str);
   if (!tagName || tagName->empty()) return std::nullopt;
 
   ReleaseInfo release;
-  release.tagName = feathercast::extensions::Utf8ToWide(*tagName);
-  release.draft = feathercast::extensions::JsonBool(json, "draft", false);
-  release.prerelease = feathercast::extensions::JsonBool(json, "prerelease", false);
-  if (auto name = feathercast::extensions::JsonString(json, "name")) release.name = feathercast::extensions::Utf8ToWide(*name);
-  if (auto html = feathercast::extensions::JsonString(json, "html_url")) release.htmlUrl = feathercast::extensions::Utf8ToWide(*html);
+  release.tagName = std::move(*tagName);
+  if (const auto* draft = root->Find("draft");
+      draft && draft->type == feathercast::json::Value::Type::Bool) {
+    release.draft = draft->boolean;
+  }
+  if (const auto* prerelease = root->Find("prerelease");
+      prerelease && prerelease->type == feathercast::json::Value::Type::Bool) {
+    release.prerelease = prerelease->boolean;
+  }
+  if (const auto* name = root->Find("name");
+      name && name->type == feathercast::json::Value::Type::String) {
+    if (auto wide = Utf8ToWideStrict(name->str)) {
+      release.name = std::move(*wide);
+    }
+  }
+  if (const auto* html = root->Find("html_url");
+      html && html->type == feathercast::json::Value::Type::String &&
+      IsHttpsUrl(html->str)) {
+    if (auto wide = Utf8ToWideStrict(html->str)) {
+      release.htmlUrl = std::move(*wide);
+    }
+  }
 
-  for (const auto& object : feathercast::extensions::JsonObjectArray(json, "assets")) {
-    auto name = feathercast::extensions::JsonString(object, "name");
-    auto url = feathercast::extensions::JsonString(object, "browser_download_url");
-    if (!name || !url || name->empty() || url->empty()) continue;
-    release.assets.push_back({feathercast::extensions::Utf8ToWide(*name),
-                              feathercast::extensions::Utf8ToWide(*url)});
+  if (const auto* assets = root->Find("assets");
+      assets && assets->type == feathercast::json::Value::Type::Array) {
+    release.assets.reserve(assets->array.size());
+    for (const auto& entry : assets->array) {
+      if (entry.type != feathercast::json::Value::Type::Object) continue;
+      const auto* assetName = entry.Find("name");
+      const auto* assetUrl = entry.Find("browser_download_url");
+      if (!assetName ||
+          assetName->type != feathercast::json::Value::Type::String ||
+          assetName->str.empty() || !assetUrl ||
+          assetUrl->type != feathercast::json::Value::Type::String ||
+          !IsHttpsUrl(assetUrl->str)) {
+        continue;
+      }
+      auto wideName = Utf8ToWideStrict(assetName->str);
+      auto wideUrl = Utf8ToWideStrict(assetUrl->str);
+      if (!wideName || !wideUrl) continue;
+      release.assets.push_back({std::move(*wideName), std::move(*wideUrl)});
+    }
   }
   return release;
 }

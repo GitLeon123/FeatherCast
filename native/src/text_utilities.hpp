@@ -278,16 +278,10 @@ struct JsonCheck {
 };
 
 inline JsonCheck CheckJson(std::string_view utf8) {
-  json::detail::Parser parser{utf8};
-  json::Value value;
-  bool valid = parser.ParseValue(value);
-  if (valid) {
-    parser.SkipWs();
-    valid = parser.pos == utf8.size();
-  }
-  if (valid) return {true, 0};
+  std::size_t errorOffset = 0;
+  if (json::Validate(utf8, &errorOffset)) return {true, 0};
   std::size_t position = 1;
-  for (std::size_t index = 0; index < parser.pos && index < utf8.size(); ++index) {
+  for (std::size_t index = 0; index < errorOffset && index < utf8.size(); ++index) {
     // Count code points, not UTF-8 continuation bytes.
     if ((static_cast<unsigned char>(utf8[index]) & 0xC0) != 0x80) ++position;
   }

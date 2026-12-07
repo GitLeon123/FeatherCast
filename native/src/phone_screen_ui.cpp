@@ -93,7 +93,9 @@ struct PhoneScreenWindow::Impl {
   ScreenCallbacks callbacks;
   bool connected = false, available = false, sound = true, fullscreen = false;
   bool controlReady = false, keyboardReady = false, audioReady = false, mouseHeld = false;
-  int generation = 0, lastX = 0, lastY = 0, wheelAccum = 0;
+  bool destroying = false, inClose = false;
+  int generation = 0, lastX = 0, lastY = 0, wheelAccum = 0, volumePercent = 100;
+  std::uint64_t uploadedFrameSerial = 0;
   std::string deviceName, sessionId;
   std::wstring detail, phase = L"Ready to share", audioDetail;
   WINDOWPLACEMENT placement{sizeof(WINDOWPLACEMENT)};
@@ -116,6 +118,7 @@ struct PhoneScreenWindow::Impl {
   std::shared_ptr<phone::ScreenPlayback> playback;  // written on the UI thread under mailbox->mutex
 
   ~Impl() {
+    destroying = true;
     Close();
     std::shared_ptr<phone::ScreenPlayback> ended;
     {
@@ -167,16 +170,22 @@ struct PhoneScreenWindow::Impl {
   void StartSession() {
     if (!connected || !available || !callbacks.start) return;
     EnsurePlayback(); CancelInput();
+    // Arm pending packet buffering before calling callbacks.start so the
+    // synchronous "pending" state and any fast "error"/"stopped" phone reply
+    // arriving before Begin(id) are never dropped.
+    playback->ArmPending();
     const auto id = callbacks.start(true);
-    if (id.empty()) { detail = L"Reconnect your phone and try again."; Update(); return; }
+    if (id.empty()) { playback->End(); detail = L"Reconnect your phone and try again."; Update(); return; }
     sessionId = id; generation = 0; controlReady = keyboardReady = audioReady = false;
-    audioDetail.clear(); shownFrame.reset(); imageBrush.Reset(); bitmap.Reset();
+    audioDetail.clear(); shownFrame.reset(); imageBrush.Reset(); bitmap.Reset(); uploadedFrameSerial = 0;
     { std::lock_guard lock(mailbox->mutex); mailbox->session = id; mailbox->frame.reset(); mailbox->statuses.clear(); }
     playback->Begin(id);
-    playback->SetAudio(sound, static_cast<float>(SendMessageW(controls[Volume], TBM_GETPOS, 0, 0)) / 100);
+    if (controls[Volume]) volumePercent = static_cast<int>(SendMessageW(controls[Volume], TBM_GETPOS, 0, 0));
+    playback->SetAudio(sound, static_cast<float>(volumePercent) / 100.0f);
     phase = L"Waiting for your phone";
     detail = L"Open FeatherCast on your phone and tap Share screen. Approve Android's screen sharing prompt within 60 seconds.";
-    SetFocus(hwnd); Update();
+    if (hwnd) SetFocus(hwnd);
+    Update();
   }
   void EndSession(bool notify = true) {
     CancelInput();
@@ -184,14 +193,22 @@ struct PhoneScreenWindow::Impl {
     sessionId.clear(); generation = 0; controlReady = keyboardReady = audioReady = false;
     { std::lock_guard lock(mailbox->mutex); mailbox->session.clear(); mailbox->frame.reset(); mailbox->statuses.clear(); }
     if (playback) playback->End();
-    shownFrame.reset(); imageBrush.Reset(); bitmap.Reset(); Update();
+    shownFrame.reset(); imageBrush.Reset(); bitmap.Reset(); uploadedFrameSerial = 0; Update();
+  }
+  void ReleaseGdi() {
+    if (font) { DeleteObject(font); font = nullptr; }
+    if (titleFont) { DeleteObject(titleFont); titleFont = nullptr; }
+    if (background) { DeleteObject(background); background = nullptr; }
+    if (canvasBackground) { DeleteObject(canvasBackground); canvasBackground = nullptr; }
   }
   void Close() {
+    const bool wasOpen = hwnd != nullptr;
+    if (controls[Volume]) volumePercent = static_cast<int>(SendMessageW(controls[Volume], TBM_GETPOS, 0, 0));
     EndSession();
-    if (fullscreen) ToggleFullscreen();
-    if (hwnd) ShowWindow(hwnd, SW_HIDE);
+    fullscreen = false;
     imageBrush.Reset();
     bitmap.Reset();
+    uploadedFrameSerial = 0;
     brush.Reset();
     target.Reset();
     buttonBrush.Reset();
@@ -203,12 +220,27 @@ struct PhoneScreenWindow::Impl {
     std::shared_ptr<phone::ScreenPlayback> ended;
     {
       std::lock_guard lock(mailbox->mutex);
+      mailbox->notifyWindow = nullptr;
+      mailbox->notified = false;
       ended = std::move(playback);
     }
     ended.reset();
+    if (hwnd) {
+      inClose = true;
+      DestroyWindow(hwnd);
+      inClose = false;
+      hwnd = nullptr;
+    }
+    controls.fill(nullptr);
+    hoverButton = nullptr;
+    ReleaseGdi();
+    if (wasOpen && !destroying && callbacks.onClosed) {
+      auto cb = callbacks.onClosed;
+      cb();
+    }
   }
   void Update() {
-    if (!controls[Start]) return;
+    if (!hwnd || !controls[Start]) return;
     EnableWindow(controls[Start], connected && available && sessionId.empty());
     EnableWindow(controls[Stop], !sessionId.empty());
     for (int id : {Back, Home, Apps}) EnableWindow(controls[id], controlReady && !sessionId.empty());
@@ -249,7 +281,7 @@ struct PhoneScreenWindow::Impl {
       if (state.state == "audio-error") audioDetail = Widen(state.detail);
       else if (state.state == "streaming") {
         if (state.generation < generation) continue;
-        if (state.generation != generation) { CancelInput(); shownFrame.reset(); imageBrush.Reset(); bitmap.Reset(); imageRect = {}; }
+        if (state.generation != generation) { CancelInput(); shownFrame.reset(); imageBrush.Reset(); bitmap.Reset(); uploadedFrameSerial = 0; imageRect = {}; }
         generation = state.generation; controlReady = state.control; keyboardReady = state.keyboard;
         audioReady = state.audio; phase = L"Screen shared"; detail = Widen(state.detail);
       } else if (state.state == "stopped" || state.state == "error") {
@@ -268,7 +300,7 @@ struct PhoneScreenWindow::Impl {
     }
   }
   void Layout() {
-    if (!controls[Start]) return;
+    if (!hwnd || !controls[Start]) return;
     RECT rc{}; GetClientRect(hwnd, &rc); scale = GetDpiForWindow(hwnd) / 96.0f * textScale;
     const float width = rc.right / scale;
     const auto place = [&](int id, float x, float y, float w, float h) {
@@ -394,9 +426,14 @@ struct PhoneScreenWindow::Impl {
         const auto& f = *shownFrame; imageRect = phone::FitScreenRect(viewport, f.width, f.height);
         if (!bitmap || bitmap->GetPixelSize().width != static_cast<UINT32>(f.width) || bitmap->GetPixelSize().height != static_cast<UINT32>(f.height)) {
           imageBrush.Reset();
-          bitmap.Reset(); target->CreateBitmap(D2D1::SizeU(f.width, f.height), f.bgra.data(), f.width * 4,
+          bitmap.Reset(); uploadedFrameSerial = 0;
+          target->CreateBitmap(D2D1::SizeU(f.width, f.height), f.bgra.data(), f.width * 4,
               D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE)), &bitmap);
-        } else bitmap->CopyFromMemory(nullptr, f.bgra.data(), f.width * 4);
+          if (bitmap) uploadedFrameSerial = f.serial;
+        } else if (f.serial == 0 || uploadedFrameSerial != f.serial) {
+          bitmap->CopyFromMemory(nullptr, f.bgra.data(), f.width * 4);
+          uploadedFrameSerial = f.serial;
+        }
         if (bitmap) {
           // Painted through a bitmap brush so the screen gets rounded corners that
           // stay inside the rounded viewport instead of poking out of it.
@@ -415,7 +452,7 @@ struct PhoneScreenWindow::Impl {
           }
         }
       }
-      if (FAILED(target->EndDraw())) { imageBrush.Reset(); bitmap.Reset(); brush.Reset(); target.Reset(); }
+      if (FAILED(target->EndDraw())) { imageBrush.Reset(); bitmap.Reset(); uploadedFrameSerial = 0; brush.Reset(); target.Reset(); }
     }
     EndPaint(hwnd, &ps);
   }
@@ -524,11 +561,11 @@ struct PhoneScreenWindow::Impl {
           case Back: if (controlReady) Input("back"); SetFocus(hwnd); break;
           case Home: if (controlReady) Input("home"); SetFocus(hwnd); break;
           case Apps: if (controlReady) Input("recents"); SetFocus(hwnd); break;
-          case Sound: sound = !sound; if (playback) playback->SetAudio(sound, static_cast<float>(SendMessageW(controls[Volume], TBM_GETPOS, 0, 0)) / 100); Update(); SetFocus(hwnd); break;
+          case Sound: sound = !sound; if (controls[Volume]) volumePercent = static_cast<int>(SendMessageW(controls[Volume], TBM_GETPOS, 0, 0)); if (playback) playback->SetAudio(sound, static_cast<float>(volumePercent) / 100.0f); Update(); SetFocus(hwnd); break;
           case Fullscreen: ToggleFullscreen(); SetFocus(hwnd); break;
         }
         return 0;
-      case WM_HSCROLL: if (playback) playback->SetAudio(sound, static_cast<float>(SendMessageW(controls[Volume], TBM_GETPOS, 0, 0)) / 100); return 0;
+      case WM_HSCROLL: if (controls[Volume]) volumePercent = static_cast<int>(SendMessageW(controls[Volume], TBM_GETPOS, 0, 0)); if (playback) playback->SetAudio(sound, static_cast<float>(volumePercent) / 100.0f); return 0;
       case kUpdated: Mailbox(); return 0;
       case WM_LBUTTONDOWN: {
         SetFocus(hwnd); const auto p = phone::ScreenCoordinates(imageRect, GET_X_LPARAM(lp) / scale, GET_Y_LPARAM(lp) / scale);
@@ -574,6 +611,16 @@ struct PhoneScreenWindow::Impl {
         if (wp <= 0xffff) Character(static_cast<wchar_t>(wp));
         else if (wp <= 0x10ffff) { const auto c = wp - 0x10000; Character(static_cast<wchar_t>(0xD800 + (c >> 10))); Character(static_cast<wchar_t>(0xDC00 + (c & 1023))); } return 0;
       case WM_CLOSE: Close(); return 0;
+      case WM_NCDESTROY:
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        hwnd = nullptr;
+        controls.fill(nullptr);
+        hoverButton = nullptr;
+        if (!inClose && !destroying && callbacks.onClosed) {
+          auto cb = callbacks.onClosed;
+          cb();
+        }
+        return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
   }
@@ -600,7 +647,7 @@ struct PhoneScreenWindow::Impl {
       button(Apps, L"Recent apps"); button(Sound, L"Mute"); button(Fullscreen, L"Full screen");
       controls[Volume] = CreateWindowExW(0, TRACKBAR_CLASSW, L"Device audio volume", WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_NOTICKS,
           0, 0, 1, 1, hwnd, reinterpret_cast<HMENU>(Volume), cls.hInstance, nullptr);
-      SendMessageW(controls[Volume], TBM_SETRANGE, TRUE, MAKELPARAM(0, 100)); SendMessageW(controls[Volume], TBM_SETPOS, TRUE, 100);
+      SendMessageW(controls[Volume], TBM_SETRANGE, TRUE, MAKELPARAM(0, 100)); SendMessageW(controls[Volume], TBM_SETPOS, TRUE, std::clamp(volumePercent, 0, 100));
       controls[Title] = CreateWindowExW(0, L"STATIC", L"Phone Screen", WS_CHILD | WS_VISIBLE | SS_LEFTNOWORDWRAP,
           0, 0, 1, 1, hwnd, reinterpret_cast<HMENU>(Title), cls.hInstance, nullptr);
       for (int id : {Status, Hint, EmptyTitle, EmptyHelp}) {

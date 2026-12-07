@@ -196,6 +196,9 @@ class Receiver {
     } else {
       CloseHandle(file.handle);
       file.handle = INVALID_HANDLE_VALUE;
+      // Mark the temp file before publishing so the Zone.Identifier stream
+      // moves atomically with MoveFileW and is never missing in Downloads.
+      MarkFileFromInternet(file.temporary.wstring());
       const auto original = std::filesystem::path(extensions::Utf8ToWide(file.progress.name));
       for (int suffix = 0; suffix < 1000; ++suffix) {
         const auto name = suffix == 0 ? original : std::filesystem::path(

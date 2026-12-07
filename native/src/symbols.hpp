@@ -3,6 +3,7 @@
 #include "core.hpp"
 
 #include <algorithm>
+#include <cwctype>
 #include <iterator>
 #include <memory>
 #include <mutex>
@@ -116,54 +117,70 @@ inline const std::vector<Symbol>& AllSymbols() {
   return kSymbols;
 }
 
-inline std::unique_ptr<std::vector<feathercast::core::PreparedSearchItem>> g_SymbolsSearchItems;
+inline std::shared_ptr<const std::vector<feathercast::core::PreparedSearchItem>> g_SymbolsSearchItems;
 inline std::mutex g_SymbolsMutex;
 
 inline void FreeSymbolsMemory() {
-  std::lock_guard<std::mutex> lock(g_SymbolsMutex);
-  g_SymbolsSearchItems.reset();
+  std::shared_ptr<const std::vector<feathercast::core::PreparedSearchItem>> stale;
+  {
+    std::lock_guard<std::mutex> lock(g_SymbolsMutex);
+    stale = std::move(g_SymbolsSearchItems);
+  }
 }
 
-inline std::vector<Symbol> SearchSymbols(std::wstring query, size_t limit = 32) {
+inline std::vector<Symbol> SearchSymbols(std::wstring_view query, size_t limit = 32) {
   if (limit == 0) return {};
-  query = feathercast::core::Trim(std::move(query));
+  while (!query.empty() && std::iswspace(query.front()) != 0) query.remove_prefix(1);
+  while (!query.empty() && std::iswspace(query.back()) != 0) query.remove_suffix(1);
   if (!query.empty() && query.front() == L':') {
-    query.erase(query.begin());
-    query = feathercast::core::Trim(std::move(query));
+    query.remove_prefix(1);
+    while (!query.empty() && std::iswspace(query.front()) != 0) query.remove_prefix(1);
   }
 
-  const auto& all = AllSymbols();
+  constexpr size_t kTotalSymbols = std::size(detail::kRawSymbols);
   std::vector<Symbol> out;
   if (query.empty()) {
-    for (const auto& symbol : all) {
-      out.push_back(symbol);
-      if (out.size() >= limit) break;
+    const size_t count = (std::min)(limit, kTotalSymbols);
+    out.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+      const auto& raw = detail::kRawSymbols[i];
+      out.push_back({raw.value, raw.label, {}});
     }
     return out;
   }
 
-  std::lock_guard<std::mutex> lock(g_SymbolsMutex);
-  if (!g_SymbolsSearchItems) {
-    g_SymbolsSearchItems = std::make_unique<std::vector<feathercast::core::PreparedSearchItem>>();
-    g_SymbolsSearchItems->reserve(all.size());
-    for (size_t i = 0; i < all.size(); ++i) {
+  std::shared_ptr<const std::vector<feathercast::core::PreparedSearchItem>> prepared;
+  {
+    std::lock_guard<std::mutex> lock(g_SymbolsMutex);
+    prepared = g_SymbolsSearchItems;
+  }
+  if (!prepared) {
+    auto built = std::make_shared<std::vector<feathercast::core::PreparedSearchItem>>();
+    built->reserve(kTotalSymbols);
+    for (size_t i = 0; i < kTotalSymbols; ++i) {
+      const auto& raw = detail::kRawSymbols[i];
       feathercast::core::SearchItem item;
       item.id = std::to_wstring(i);
       item.kind = L"symbol";
       item.source = L"symbol";
-      item.name = all[i].label;
-      item.keywords = all[i].keywords;
-      item.keywords.push_back(all[i].value);
-      g_SymbolsSearchItems->push_back(feathercast::core::PrepareSearchItem(std::move(item)));
+      item.name = raw.label;
+      item.keywords = detail::SplitKeywords(raw.keywords);
+      item.keywords.push_back(raw.value);
+      built->push_back(feathercast::core::PrepareSearchItem(std::move(item)));
     }
+    std::lock_guard<std::mutex> lock(g_SymbolsMutex);
+    if (!g_SymbolsSearchItems) g_SymbolsSearchItems = built;
+    prepared = g_SymbolsSearchItems;
   }
 
   feathercast::core::SearchOptions options;
   options.limit = limit;
-  const auto order = feathercast::core::SearchPrepared(query, *g_SymbolsSearchItems, {}, options);
+  const auto order = feathercast::core::SearchPrepared(
+      std::wstring(query), *prepared, {}, options);
   out.reserve(order.size());
   for (const auto index : order) {
-    out.push_back(all[index]);
+    const auto& raw = detail::kRawSymbols[index];
+    out.push_back({raw.value, raw.label, {}});
     if (out.size() >= limit) break;
   }
   return out;

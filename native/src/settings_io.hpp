@@ -78,25 +78,41 @@ inline LoadResult LoadSettingsFile(const std::filesystem::path& settingsPath) {
     return result;
   }
 
-  std::ifstream file(settingsPath, std::ios::binary);
-  if (!file) {
-    result.status = feathercast::settings::ParseStatus::Invalid;
-    result.persistenceAllowed = false;
-    result.message = L"FeatherCast could not read settings.json. "
-                     L"Automatic settings saves are disabled.";
-    return result;
-  }
-  std::ostringstream buffer;
-  buffer << file.rdbuf();
-  if (!file.good() && !file.eof()) {
-    result.status = feathercast::settings::ParseStatus::Invalid;
-    result.persistenceAllowed = false;
-    result.message = L"FeatherCast could not finish reading settings.json. "
-                     L"Automatic settings saves are disabled.";
-    return result;
+  std::string contents;
+  {
+    std::ifstream file(settingsPath, std::ios::binary);
+    if (!file) {
+      result.status = feathercast::settings::ParseStatus::Invalid;
+      result.persistenceAllowed = false;
+      result.message = L"FeatherCast could not read settings.json. "
+                       L"Automatic settings saves are disabled.";
+      return result;
+    }
+    file.seekg(0, std::ios::end);
+    const std::streamoff size = file.tellg();
+    if (size >= 0) {
+      file.seekg(0, std::ios::beg);
+      if (size > 0) {
+        contents.resize(static_cast<std::size_t>(size));
+        file.read(contents.data(), size);
+        contents.resize(static_cast<std::size_t>(file.gcount()));
+      }
+    } else {
+      file.clear();
+      std::ostringstream buffer;
+      buffer << file.rdbuf();
+      contents = buffer.str();
+    }
+    if (!file.good() && !file.eof()) {
+      result.status = feathercast::settings::ParseStatus::Invalid;
+      result.persistenceAllowed = false;
+      result.message = L"FeatherCast could not finish reading settings.json. "
+                       L"Automatic settings saves are disabled.";
+      return result;
+    }
   }
 
-  const auto parsed = feathercast::settings::ParseSettingsDocument(buffer.str());
+  const auto parsed = feathercast::settings::ParseSettingsDocument(contents);
   result.value = parsed.value;
   result.status =
       parsed.status == feathercast::settings::ParseStatus::Missing

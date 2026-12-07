@@ -132,6 +132,7 @@
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -199,6 +200,7 @@ constexpr int HOTKEY_SCREENSHOT_FULLSCREEN = 0x4C45;
 constexpr int HOTKEY_SCREENSHOT_REGION = 0x4C46;
 constexpr int HOTKEY_RECORD_FULLSCREEN = 0x4C47;
 constexpr int HOTKEY_RECORD_REGION = 0x4C48;
+constexpr int HOTKEY_PRINTSCREEN = 0x4C49;
 constexpr UINT TIMER_CLOCK_DISPLAY = 3;
 constexpr UINT TIMER_VOLUME_REFRESH = 5;
 constexpr UINT TIMER_VOLUME_WRITE = 15;
@@ -214,11 +216,19 @@ constexpr UINT TIMER_ICON_PROMOTE = 14;
 constexpr UINT TIMER_APP_DISCOVERY_REFRESH = 16;
 constexpr UINT TIMER_START_DISMISS = 17;
 constexpr UINT TIMER_TRAY_RETRY = 18;
+constexpr UINT TIMER_DEEP_IDLE = 19;
+constexpr UINT TIMER_STARTUP_IDLE_TRIM = 20;
 constexpr UINT TIMER_SETTINGS_STATUS = 30;
 constexpr UINT TIMER_SEARCH_BUSY = 41;
 constexpr UINT OVERLAY_ACTIVATION_INTERVAL_MS = 50;
 constexpr UINT APP_DISCOVERY_REFRESH_DELAY_MS = 750;
 constexpr UINT RENDER_RECOVERY_MAX_DELAY_MS = 1000;
+constexpr UINT DEEP_IDLE_DELAY_MS = 45'000;
+constexpr UINT STARTUP_IDLE_TRIM_DELAY_MS = 2'000;
+
+#ifndef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+constexpr ULONG PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION = 0x4;
+#endif
 
 using ScreenshotToolbarAction = feathercast::screenshot::ToolbarAction;
 
@@ -346,6 +356,7 @@ using feathercast::settings::JsonEscape;
 std::wstring Utf8ToWide(const std::string& value) {
   if (value.empty()) return L"";
   const int needed = MultiByteToWideChar(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), nullptr, 0);
+  if (needed <= 0) return L"";
   std::wstring out(needed, L'\0');
   MultiByteToWideChar(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), out.data(), needed);
   return out;
@@ -354,6 +365,7 @@ std::wstring Utf8ToWide(const std::string& value) {
 std::string WideToUtf8(const std::wstring& value) {
   if (value.empty()) return "";
   const int needed = WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
+  if (needed <= 0) return "";
   std::string out(needed, '\0');
   WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), out.data(), needed, nullptr, nullptr);
   return out;
@@ -460,7 +472,7 @@ bool IsStoreLikeSource(const std::wstring& source) {
 
 DisplayItem AppDisplay(const AppEntry& app) {
   DisplayItem item;
-  item.app = app;
+  item.MutableApp() = app;
   return item;
 }
 
@@ -480,21 +492,20 @@ AppEntry QuicklinkApp(const Quicklink& link) {
 
 DisplayItem WindowDisplay(const WindowEntry& window) {
   DisplayItem item;
-  item.isWindow = true;
-  item.window = window;
+  item.MutableWindow() = window;
   return item;
 }
 
 DisplayItem ExtensionDisplay(const feathercast::extensions::QueryResultItem& result) {
   DisplayItem item;
-  item.isExtension = true;
-  item.extension = result;
+  auto& ext = item.MutableExtensionPayload();
+  ext.item = result;
   item.commandDetail = result.pluginName.empty() ? L"Extension" : L"Extension - " + result.pluginName;
   if (!result.subtitle.empty()) item.commandDetail += L" - " + result.subtitle;
-  item.commandKeywords = result.keywords;
-  item.commandKeywords.push_back(result.title);
-  item.commandKeywords.push_back(result.pluginName);
-  item.commandKeywords.push_back(result.subtitle);
+  ext.keywords = result.keywords;
+  ext.keywords.push_back(result.title);
+  ext.keywords.push_back(result.pluginName);
+  ext.keywords.push_back(result.subtitle);
   return item;
 }
 
@@ -512,19 +523,19 @@ std::wstring SingleLinePreview(std::wstring text, size_t maxChars = 96) {
 
 DisplayItem SnippetDisplay(const feathercast::snippets::Snippet& snippet) {
   DisplayItem item;
-  item.isSnippet = true;
-  item.snippet = snippet;
+  auto& payload = item.MutableSnippetPayload();
+  payload.snippet = snippet;
   item.commandDetail = L"Snippet - " + snippet.keyword;
-  item.commandKeywords = {L"snippet", L"text", L"paste", snippet.keyword, snippet.text};
+  payload.keywords = {L"snippet", L"text", L"paste", snippet.keyword, snippet.text};
   return item;
 }
 
 DisplayItem ClipboardDisplay(const ClipboardEntry& entry) {
   DisplayItem item;
-  item.isClipboard = true;
-  item.clipboard = entry;
+  auto& payload = item.MutableClipboardPayload();
+  payload.entry = entry;
   item.commandDetail = L"Clipboard History";
-  item.commandKeywords = {L"clipboard", L"history", L"paste", entry.text};
+  payload.keywords = {L"clipboard", L"history", L"paste", entry.text};
   return item;
 }
 
@@ -801,28 +812,35 @@ class AsyncDiagnostics {
       stopping_ = true;
     }
     wake_.notify_all();
+    std::unique_lock lock(mutex_);
+    done_.wait(lock, [this] { return runningCount_ == 0; });
   }
 
   void Enqueue(std::wstring category, std::wstring line) {
     if (!g_diagnosticsEnabled.load(std::memory_order_acquire)) return;
     if (category.empty() || line.empty()) return;
     line.resize(std::min<std::size_t>(line.size(), 2048));
+    bool notify = false;
     {
       std::lock_guard lock(mutex_);
       if (stopping_) return;
-      if (!worker_.joinable()) {
-        try {
-          worker_ = std::jthread([this](std::stop_token token) {
-            WorkerLoop(token);
-          });
-        } catch (...) {
-          return;
-        }
-      }
       if (entries_.size() >= kMaxEntries) entries_.pop_front();
       entries_.push_back({std::move(category), std::move(line)});
+      if (!workerActive_) {
+        workerActive_ = true;
+        ++runningCount_;
+        try {
+          std::thread([this] { WorkerLoop(); }).detach();
+        } catch (...) {
+          workerActive_ = false;
+          --runningCount_;
+          return;
+        }
+      } else {
+        notify = true;
+      }
     }
-    wake_.notify_one();
+    if (notify) wake_.notify_one();
   }
 
  private:
@@ -833,16 +851,31 @@ class AsyncDiagnostics {
 
   static constexpr std::size_t kMaxEntries = 512;
 
-  void WorkerLoop(std::stop_token token) {
+  void WorkerLoop() {
+    struct ExitGuard {
+      AsyncDiagnostics* self;
+      ~ExitGuard() {
+        std::lock_guard lock(self->mutex_);
+        --self->runningCount_;
+        if (self->runningCount_ == 0) self->done_.notify_all();
+      }
+    } guard{this};
+
+    constexpr auto kIdleTimeout = std::chrono::seconds(5);
     for (;;) {
       Entry entry;
       {
         std::unique_lock lock(mutex_);
-        wake_.wait(lock, [&] {
-          return stopping_ || token.stop_requested() || !entries_.empty();
+        const bool woke = wake_.wait_for(lock, kIdleTimeout, [this] {
+          return stopping_ || !entries_.empty();
         });
-        if (entries_.empty() && (stopping_ || token.stop_requested())) return;
-        if (entries_.empty()) continue;
+        if (entries_.empty()) {
+          if (stopping_ || !woke) {
+            workerActive_ = false;
+            return;
+          }
+          continue;
+        }
         entry = std::move(entries_.front());
         entries_.pop_front();
       }
@@ -873,8 +906,10 @@ class AsyncDiagnostics {
 
   std::mutex mutex_;
   std::condition_variable wake_;
+  std::condition_variable done_;
   std::deque<Entry> entries_;
-  std::jthread worker_;
+  int runningCount_ = 0;
+  bool workerActive_ = false;
   bool stopping_ = false;
 };
 
@@ -1513,9 +1548,25 @@ std::wstring ProcessPath(DWORD pid) {
   std::wstring out;
   HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
   if (!process) return out;
-  wchar_t buf[32768]{};
-  DWORD size = static_cast<DWORD>(std::size(buf));
-  if (QueryFullProcessImageNameW(process, 0, buf, &size)) out.assign(buf, size);
+  wchar_t stackBuf[1024];
+  DWORD size = static_cast<DWORD>(std::size(stackBuf));
+  if (QueryFullProcessImageNameW(process, 0, stackBuf, &size)) {
+    out.assign(stackBuf, size);
+  } else if (GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
+    std::wstring heapBuf(2048, L'\0');
+    for (;;) {
+      DWORD cap = static_cast<DWORD>(heapBuf.size());
+      if (QueryFullProcessImageNameW(process, 0, heapBuf.data(), &cap)) {
+        heapBuf.resize(cap);
+        out = std::move(heapBuf);
+        break;
+      }
+      if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || heapBuf.size() >= 32768) {
+        break;
+      }
+      heapBuf.resize(heapBuf.size() * 2);
+    }
+  }
   CloseHandle(process);
   return out;
 }
@@ -1840,7 +1891,9 @@ bool OpenClipboardForWrite(HWND owner) {
   }
 }
 
-bool RestoreClipboard(HWND owner, const ClipboardSnapshot& snapshot) {
+bool RestoreClipboard(HWND owner, const ClipboardSnapshot& snapshot,
+                      std::atomic<DWORD>* internalSequenceOut = nullptr,
+                      std::atomic<DWORD>* restoredSequenceOut = nullptr) {
   if (!OpenClipboardForWrite(owner)) return false;
   ScopeExit closeClipboard([] { CloseClipboard(); });
   if (!EmptyClipboard()) return false;
@@ -1854,6 +1907,15 @@ bool RestoreClipboard(HWND owner, const ClipboardSnapshot& snapshot) {
       if (SetClipboardData(format, memory)) continue;
     }
     GlobalFree(memory);
+  }
+  // Record the sequence number BEFORE CloseClipboard dispatches WM_CLIPBOARDUPDATE
+  // so the clipboard monitor cannot race ahead and record/sync the restore.
+  const DWORD seq = GetClipboardSequenceNumber();
+  if (internalSequenceOut) {
+    internalSequenceOut->store(seq, std::memory_order_release);
+  }
+  if (restoredSequenceOut) {
+    restoredSequenceOut->store(seq, std::memory_order_release);
   }
   return true;
 }
@@ -2127,7 +2189,9 @@ void StartInputBrokerClient(HWND hwnd) {
       }
       g_inputBrokerConnected.store(false);
       AppendHookLog(L"[Hook] Disconnected from InputBroker\n");
-      PostMessageW(hwnd, WM_BROKER_STATE_CHANGED, 0, 0);
+      if (WaitForSingleObject(stop, 0) != WAIT_OBJECT_0) {
+        PostMessageW(hwnd, WM_BROKER_STATE_CHANGED, 0, 0);
+      }
       CloseHandle(pipe);
       if (!pause(1000)) break;
     }
@@ -2135,7 +2199,10 @@ void StartInputBrokerClient(HWND hwnd) {
 }
 
 void StopInputBrokerClient() {
-  if (!g_brokerClientThread.joinable()) return;
+  if (!g_brokerClientThread.joinable()) {
+    g_inputBrokerConnected.store(false);
+    return;
+  }
   SetEvent(g_brokerClientStop);
   // A broker that stops reading could leave a pipe write blocked; cancel it
   // instead of hanging shutdown.
@@ -2144,6 +2211,7 @@ void StopInputBrokerClient() {
     CancelSynchronousIo(thread);
   }
   g_brokerClientThread.join();
+  g_inputBrokerConnected.store(false);
   CloseHandle(g_brokerClientStop);
   CloseHandle(g_brokerClientWake);
   g_brokerClientStop = g_brokerClientWake = nullptr;
@@ -2283,7 +2351,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
           if (hwnd_ && !stopThreads_) {
             PostMessageW(hwnd_, WM_BACKGROUND_TASK_ERROR, 0, 0);
           }
-        }),
+        }, DatabasePath()),
         fileSearchEvents_([this] {
           NotifyRuntimeEvents();
         }),
@@ -2401,7 +2469,8 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     snippetsFingerprint_ = loadedSnippets.fingerprint;
     snippetsWritable_ = loadedSnippets.Writable();
     snippetsLoadMessage_ = loadedSnippets.message;
-    systemFolders_ = SystemFolderEntries();
+    phoneLinkWasEnabled_ = settings_.phoneLinkEnabled;
+    processStartTick_ = GetTickCount64();
     if (!SetStartOnStartup(settings_.startOnStartup) && settings_.startOnStartup) {
       settings_.startOnStartup = false;
       if (!settingsPersistenceBlocked_) {
@@ -2429,6 +2498,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       persistence_.SaveTimers(timerState_);
     }
     stopThreads_ = true;
+    StopInputBrokerClient();
     timerService_.Stop();
     timerEvents_.Close();
     captureService_.Shutdown();
@@ -2472,25 +2542,31 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       g_app.store(nullptr);
       return 1;
     }
-    if (!InitializeFactories() || !RegisterWindowClass() || !CreateMainWindow() ||
-        !CreateSettingsWindow() || !CreateVolumeWindow() ||
-        !CreateCaptureWindows()) {
+    if (!InitializeFactories() || !RegisterWindowClass() || !CreateMainWindow()) {
       MessageBoxW(nullptr, L"FeatherCast could not initialize its native windows or graphics factories.",
                   L"FeatherCast Startup", MB_OK | MB_ICONERROR);
+      if (hwnd_ && IsWindow(hwnd_)) {
+        DestroyWindow(hwnd_);
+        hwnd_ = nullptr;
+      }
       ReleaseComResources();
       CoUninitialize();
       g_app.store(nullptr);
       return 1;
     }
-    RegisterShellChangeNotifications();
-    StartInputBrokerClient(hwnd_);
-    // Move the cold D2D/DWrite/DirectComposition setup out of the first
-    // shortcut reveal. The normal startup path lets the message loop process
-    // input between each later operation; --show prewarms before revealing.
-    if (options_.show) {
+    const bool hiddenStartup =
+        !options_.show && !onboardingPending_ && !options_.phone && !options_.sendToPhone;
+    if (!hiddenStartup) {
+      RegisterShellChangeNotifications();
+    }
+    if (IsExclusiveWinShortcut(shortcut_)) {
+      StartInputBrokerClient(hwnd_);
+    }
+    // Only prewarm D3D11/D2D/DComp/DWrite when opening visibly at startup.
+    // Hidden login launches stay free of GPU devices, swap chains, and DWrite
+    // until the user's first interactive open.
+    if (options_.show || onboardingPending_) {
       PrewarmInteractiveSurfaces();
-    } else {
-      PostMessageW(hwnd_, WM_PREWARM_SURFACES, 0, 0);
     }
     persistence_.Start();
     fileSearchService_.Start();
@@ -2516,9 +2592,9 @@ class FeatherCastApp : public feathercast::accessibility::Model {
               ? L"Settings could not be preserved; automatic saves are disabled."
               : L"Invalid settings were preserved and defaults are active.");
     }
-    extensions_.Initialize(UserDataPath(), ExeDirectory(), hwnd_, WM_REBUILD_RESULTS);
-    extensions_.SetConcurrencyLimit(
-        performanceGovernor_.Policy().pluginWorkers);
+    if (!hiddenStartup) {
+      EnsureExtensionsInitialized();
+    }
     const bool hotKeyReady = RegisterAllHotKeys();
     const bool hookReady = hookThread_.IsRunning() || g_inputBrokerConnected.load(std::memory_order_relaxed);
     if (!hotKeyReady && !hookReady) {
@@ -2557,14 +2633,20 @@ class FeatherCastApp : public feathercast::accessibility::Model {
         [this](const DiscoveryRequest& request, std::stop_token token) {
           return PerformDiscovery(request, token);
         });
-    // Restore the last catalog and refresh even for a hidden login launch.
-    // App discovery must finish independently of the overlay's visibility.
+    // Restore the last catalog immediately; on a hidden startup with any valid
+    // cached catalog, skip live COM/Shell discovery until the first open so
+    // login stays free of Shell/WinRT/IE DLLs and threads.
+    if (hiddenStartup) {
+      deferLiveDiscovery_.store(true, std::memory_order_release);
+    }
     StartAppDiscovery(false, true);
 
     if (options_.show || onboardingPending_) {
       ShowOverlay(View::Search);
     } else {
       UpdateBackgroundState();
+      SetTimer(hwnd_, TIMER_STARTUP_IDLE_TRIM, STARTUP_IDLE_TRIM_DELAY_MS,
+               nullptr);
     }
     if (onboardingPending_) {
       // First run: show how to open FeatherCast again, then never repeat it.
@@ -2632,6 +2714,10 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     g_app.store(nullptr);
     hookThread_.Stop();
     ShutdownBackgroundWorkers();
+    if (hwnd_ && IsWindow(hwnd_)) {
+      DestroyWindow(hwnd_);
+      hwnd_ = nullptr;
+    }
     ReleaseComResources();
     CoUninitialize();
     return *quitExitCode_;
@@ -2663,10 +2749,21 @@ class FeatherCastApp : public feathercast::accessibility::Model {
   }
 
   bool IsFeatherCastWindow(HWND window) const {
-    return window &&
-           (window == hwnd_ || window == settingsHwnd_ || window == volumeHwnd_ ||
-            window == captureSelectorHwnd_ ||
-            window == recordingControlHwnd_);
+    if (!window) return false;
+    const HWND phoneHwnd = phoneWindow_.Hwnd();
+    const HWND phoneScreenHwnd = phoneScreenWindow_.Hwnd();
+    if (window == hwnd_ || window == settingsHwnd_ || window == volumeHwnd_ ||
+        window == captureSelectorHwnd_ || window == recordingControlHwnd_ ||
+        (phoneHwnd && window == phoneHwnd) ||
+        (phoneScreenHwnd && window == phoneScreenHwnd)) {
+      return true;
+    }
+    if (libraryManagerOpen_) {
+      DWORD pid = 0;
+      GetWindowThreadProcessId(window, &pid);
+      if (pid == GetCurrentProcessId()) return true;
+    }
+    return false;
   }
 
   std::optional<ForegroundSnapshot> CaptureForegroundSnapshot(
@@ -2774,6 +2871,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     bool recordingShortcut = false;
     bool recordingControls = false;
     bool configuredPrintScreen = false;
+    bool printScreenHotKeyRegistered = false;
 
     bool SameShortcuts(const HookConfig& other) const {
       return launcher == other.launcher && capture == other.capture &&
@@ -2812,6 +2910,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
         feathercast::ui::CaptureUiController::RecordingControlsEnabled(
             captureUiState_);
     config.configuredPrintScreen = HasConfiguredPrintScreenShortcut();
+    config.printScreenHotKeyRegistered = printScreenHotKeyRegistered_;
     if (config == publishedHookConfig_) return;
     publishedHookConfig_ = config;
     {
@@ -2918,7 +3017,11 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       if (target) PostMessageW(target, WM_APP_WINKEY_TRIGGER, 0, 0);
     }
 
-    if (down && IsModifier(vk)) SetHookModifier(vk, true);
+    if (down && IsModifier(vk)) {
+      SetHookModifier(vk, true);
+    } else if (down && !IsModifier(vk)) {
+      SyncHookModifiersFromSystem();
+    }
     const PressedModifiers modifiers = hookModifiers_;
     const auto finishModifier = [&] {
       if (up && IsModifier(vk)) SetHookModifier(vk, false);
@@ -2980,6 +3083,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     if (handleCaptureShortcuts()) return 1;
 
     if (vk == VK_SNAPSHOT && !config.configuredPrintScreen &&
+        !config.printScreenHotKeyRegistered &&
         !modifiers.ctrl && !modifiers.alt && !modifiers.shift &&
         !modifiers.win) {
       if (down && !hookPrintScreenPressed_) {
@@ -3019,8 +3123,8 @@ class FeatherCastApp : public feathercast::accessibility::Model {
   LauncherLiveStatus() const {
     const bool emptyState =
         flatItems_.empty() ||
-        (flatItems_.size() == 1 && flatItems_.front().isCapability &&
-         flatItems_.front().capability.stableId.starts_with(L"empty:"));
+        (flatItems_.size() == 1 && flatItems_.front().IsCapability() &&
+         flatItems_.front().Capability().stableId.starts_with(L"empty:"));
     return feathercast::accessibility_projection::ProjectLiveStatus(
         fileIndexLoadPending_ &&
             feathercast::search_scope::Parse(query_).scope ==
@@ -3520,7 +3624,8 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       markOffscreen(note);
       items.push_back(std::move(note));
     }
-    if (settingsCategory_ == SettingsCategory::Extensions) {
+    if (settingsCategory_ == SettingsCategory::Extensions &&
+        extensions_.PluginCount() > 0) {
       const float width = static_cast<float>(client.right) / scale;
       float y = kSettTop + kSettSection + settingsRowHeight_ -
                 static_cast<float>(settingsVisualScroll_.Value());
@@ -3580,7 +3685,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       }
       if (settingsCategory_ == SettingsCategory::Shortcut) ++count;
       if (settingsCategory_ == SettingsCategory::Extensions) {
-        count += static_cast<int>(extensions_.Health().size());
+        count += static_cast<int>(extensions_.PluginCount());
       }
       if (settingsStatus_) ++count;
       return count;
@@ -4230,7 +4335,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
             trayRetriesLeft_ = 0;
           }
         } else if (wParam == TIMER_CLOCK_DISPLAY) {
-          if (visible_ && (browseView_ == BrowseView::Timers || (actionMode_ && actionTarget_.timerRequest))) {
+          if (visible_ && (browseView_ == BrowseView::Timers || (actionMode_ && actionTarget_.HasTimer()))) {
             RequestSearch();
           } else {
             KillTimer(hwnd_, TIMER_CLOCK_DISPLAY);
@@ -4267,6 +4372,11 @@ class FeatherCastApp : public feathercast::accessibility::Model {
           MarkSearchDataChanged();
           if (visible_) RequestSearch();
         } else if (wParam == TIMER_SHORTCUT_TOGGLE) {
+          if (hookWinDown_.load(std::memory_order_relaxed) &&
+              (GetAsyncKeyState(VK_LWIN) & 0x8000) == 0 &&
+              (GetAsyncKeyState(VK_RWIN) & 0x8000) == 0) {
+            hookWinDown_.store(false, std::memory_order_relaxed);
+          }
           if (!pendingShortcutToggleRequestId_) {
             KillTimer(hwnd_, TIMER_SHORTCUT_TOGGLE);
           } else if (!hookWinDown_.load(std::memory_order_relaxed)) {
@@ -4317,6 +4427,13 @@ class FeatherCastApp : public feathercast::accessibility::Model {
           }
           KillTimer(hwnd_, TIMER_START_DISMISS);
           OpenSearchFromShortcut();
+        } else if (wParam == TIMER_DEEP_IDLE) {
+          EnterDeepIdle();
+        } else if (wParam == TIMER_STARTUP_IDLE_TRIM) {
+          KillTimer(hwnd_, TIMER_STARTUP_IDLE_TRIM);
+          if (!IsAnyWindowForeground()) {
+            feathercast::performance::TrimIdleMemory(true);
+          }
         }
         return 0;
       case WM_CREATE:
@@ -4333,9 +4450,16 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       case WM_THEMECHANGED:
       case WM_SETTINGCHANGE:
       case WM_DISPLAYCHANGE:
-        RefreshSystemPreferences();
-        ApplySurfaceChrome(hwnd_);
         if (msg == WM_DISPLAYCHANGE) {
+          if (captureUiState_.phase ==
+                  feathercast::ui::CapturePhase::SelectingScreenshot ||
+              captureUiState_.phase ==
+                  feathercast::ui::CapturePhase::SelectingRecording) {
+            CancelCaptureSelection();
+          } else if (captureUiState_.phase !=
+                     feathercast::ui::CapturePhase::Idle) {
+            StopRecording();
+          }
           animationClockMonitor_ = nullptr;
           animationFramePeriodQpc_ = 0;
           RephaseAnimationClock();
@@ -4347,13 +4471,30 @@ class FeatherCastApp : public feathercast::accessibility::Model {
             if (d3dDevice_) ScheduleRenderRecovery(L"display-change", S_OK);
           }
         }
-        InvalidateRect(hwnd, nullptr, FALSE);
+        if (!IsAnyWindowForeground()) {
+          systemPreferencesDirty_ = true;
+          return 0;
+        }
+        RefreshSystemPreferences();
+        if (visible_) {
+          ApplySurfaceChrome(hwnd_);
+          InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        if (settingsHwnd_ && IsWindowVisible(settingsHwnd_)) {
+          ApplySurfaceChrome(settingsHwnd_);
+          RepaintWindow(settingsHwnd_);
+        }
+        if (volumeVisible_ && volumeHwnd_) {
+          ApplySurfaceChrome(volumeHwnd_);
+          RepaintWindow(volumeHwnd_);
+        }
         return 0;
       case WM_CLIPBOARDUPDATE:
         OnClipboardUpdate();
         return 0;
       case WM_HOTKEY:
         if (recording_ || libraryManagerOpen_) return 0;
+        EnterInteractiveScheduling();
         if (const auto command = commandHotKeys_.Find(static_cast<int>(wParam))) {
           ExecuteCommand(*command);
           return 0;
@@ -4364,16 +4505,30 @@ class FeatherCastApp : public feathercast::accessibility::Model {
               GetForegroundWindow(), static_cast<DWORD>(GetMessageTime())));
           return 0;
         }
+        if (static_cast<int>(wParam) == HOTKEY_PRINTSCREEN) {
+          BeginCapture(feathercast::ui::CaptureShortcutTarget::ScreenshotRegion);
+          return 0;
+        }
         if (const auto target =
                 CaptureTargetForHotKey(static_cast<int>(wParam))) {
           BeginCapture(*target);
           return 0;
         }
         break;
-      case WM_SHORTCUT_TOGGLE:
+      case WM_SHORTCUT_TOGGLE: {
+        EnterInteractiveScheduling();
+        if (hookWinDown_.load(std::memory_order_relaxed) &&
+            (GetAsyncKeyState(VK_LWIN) & 0x8000) == 0 &&
+            (GetAsyncKeyState(VK_RWIN) & 0x8000) == 0) {
+          hookWinDown_.store(false, std::memory_order_relaxed);
+        }
         if (const std::uint64_t requestId = static_cast<std::uint64_t>(wParam);
             ShortcutToggleNeedsWinRelease(requestId) &&
             hookWinDown_.load(std::memory_order_relaxed)) {
+          if (pendingShortcutToggleRequestId_ != 0 &&
+              pendingShortcutToggleRequestId_ != requestId) {
+            TakeShortcutToggleRequest(pendingShortcutToggleRequestId_);
+          }
           pendingShortcutToggleRequestId_ = requestId;
           if (!SetTimer(hwnd_, TIMER_SHORTCUT_TOGGLE, 1, nullptr)) {
             pendingShortcutToggleRequestId_ = 0;
@@ -4383,11 +4538,13 @@ class FeatherCastApp : public feathercast::accessibility::Model {
           DispatchShortcutToggle(requestId);
         }
         return 0;
+      }
       case WM_OVERLAY_RETRY_ACTIVATION:
         RetryOverlayActivation();
         return 0;
       case WM_CAPTURE_SHORTCUT:
         if (!recording_) {
+          EnterInteractiveScheduling();
           BeginCapture(
               static_cast<feathercast::ui::CaptureShortcutTarget>(wParam));
         }
@@ -4400,6 +4557,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
         return 0;
       case WM_APP_WINKEY_TRIGGER:
         if (IsExclusiveWinShortcut(shortcut_) && !recording_) {
+          EnterInteractiveScheduling();
           HandleWinKeyTrigger();
         }
         return 0;
@@ -4420,6 +4578,8 @@ class FeatherCastApp : public feathercast::accessibility::Model {
         StopInputBrokerClient();
         g_mainWindow.store(nullptr, std::memory_order_release);
         KillTimer(hwnd, TIMER_APP_DISCOVERY_REFRESH);
+        KillTimer(hwnd, TIMER_DEEP_IDLE);
+        KillTimer(hwnd, TIMER_STARTUP_IDLE_TRIM);
         UnregisterShellChangeNotifications();
         CancelRenderRetry(hwnd);
         StopAnimationClock();
@@ -4713,6 +4873,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
         return 0;
       case WM_DISCOVERY_FAILED:
         OnDiscoveryFailed();
+        return 0;
       case WM_PASTE_NOT_DELIVERED:
         ShowTrayNotification(L"FeatherCast Paste",
                              L"The text is on the clipboard. Press Ctrl+V to paste it.");
@@ -4803,7 +4964,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
           break;
       }
     }
-    OnPersistenceEvents(remaining);
+    const bool persistenceMore = OnPersistenceEvents(remaining);
     auto snippetSaves = drain(snippetSaveEvents_, 2);
     for (auto& completion : snippetSaves.events) {
       HandleSnippetSaveCompleted(std::move(completion));
@@ -4819,11 +4980,19 @@ class FeatherCastApp : public feathercast::accessibility::Model {
           Trim(*observation.text).empty()) {
         continue;
       }
-      if (observation.phoneAllowed) ForwardClipboardToPhone(*observation.text);
+      const DWORD restoredSequence =
+          restoredClipboardSequence_.load(std::memory_order_acquire);
+      const bool restored =
+          restoredSequence != 0 && observation.sequence == restoredSequence;
+      if (observation.phoneAllowed && !restored) {
+        ForwardClipboardToPhone(*observation.text);
+      }
       // Text FeatherCast placed itself (copied results, paste helpers) does
       // not go into the history.
-      const DWORD internalSequence = internalClipboardSequence_.load();
-      const bool internal = internalSequence != 0 && observation.sequence == internalSequence;
+      const DWORD internalSequence =
+          internalClipboardSequence_.load(std::memory_order_acquire);
+      const bool internal =
+          internalSequence != 0 && observation.sequence == internalSequence;
       if (ClipboardHistoryActive() && !internal) {
         HandleClipboardText(std::move(*observation.text));
       }
@@ -4879,7 +5048,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       }
       {
         std::lock_guard lock(dataMutex_);
-        fileIndex_ = *projection.files;
+        fileIndex_ = projection.files;
       }
       fileIndexProjectionPending_ = false;
       fileIndexLoaded_ = true;
@@ -4984,9 +5153,9 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       DebugPerformanceLog(diagnostic);
     }
     presentBackpressureObserved_ = false;
-    if (pending != 0 || capture.more || snippetSaves.more ||
-        snippetLoads.more || clipboard.more || timers.more || search.more ||
-        discovery.more || fileIndex.more || projections.more ||
+    if (pending != 0 || capture.more || persistenceMore || snippetSaves.more ||
+        snippetLoads.more || clipboard.more || phone.more || timers.more ||
+        search.more || discovery.more || fileIndex.more || projections.more ||
         fileSearch.more || previews.more || decodedIcons.more || network.more) {
       NotifyRuntimeEvents();
     }
@@ -5096,7 +5265,9 @@ class FeatherCastApp : public feathercast::accessibility::Model {
 
   void ExecuteTimerItem(const DisplayItem& item) {
     using feathercast::timers::Action;
-    const auto& request = *item.timerRequest;
+    const auto* requestPtr = item.TimerRequest();
+    if (!requestPtr) return;
+    const auto& request = *requestPtr;
     if (!timersLoaded_) {
       SetOverlayStatus(StatusSeverity::Error, L"Timers are not available yet. Open Settings for storage errors.");
       return;
@@ -5125,8 +5296,8 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     else RequestSearch();
   }
 
-  void OnPersistenceEvents(std::size_t& remaining) {
-    if (remaining == 0) return;
+  bool OnPersistenceEvents(std::size_t& remaining) {
+    if (remaining == 0) return false;
     auto persistence = persistenceEvents_.Drain(std::min(remaining, size_t{8}));
     remaining -= persistence.events.size();
     for (auto& queued : persistence.events) {
@@ -5231,8 +5402,56 @@ class FeatherCastApp : public feathercast::accessibility::Model {
               if (!event.entry) {
                 ReportPersistenceFailure(event.error.message.empty() ? L"Clipboard history could not be saved." : Utf8ToWide(event.error.message));
               } else if (settings_.clipboardHistoryEnabled) {
-                persistence_.LoadClipboard(ClipboardHistoryLimit(),
-                                           settings_.clipboardRetentionDays);
+                const auto& stored = *event.entry;
+                ClipboardEntry item;
+                item.id = std::to_wstring(stored.id);
+                item.text = stored.text;
+                item.preview = stored.preview;
+                item.capturedAt = stored.capturedAt;
+                item.pinned = stored.pinned;
+                const std::size_t limit = ClipboardHistoryLimit();
+                const long long nowSec = static_cast<long long>(
+                    std::chrono::system_clock::to_time_t(
+                        std::chrono::system_clock::now()));
+                const long long retentionCutoff =
+                    settings_.clipboardRetentionDays > 0
+                        ? std::max(0LL, nowSec -
+                                            static_cast<long long>(
+                                                settings_.clipboardRetentionDays) *
+                                                86400LL)
+                        : 0LL;
+                {
+                  std::lock_guard lock(dataMutex_);
+                  std::erase_if(clipboardHistory_, [&](const ClipboardEntry& existing) {
+                    if (existing.id == item.id) return true;
+                    if (!existing.pinned && retentionCutoff > 0 &&
+                        existing.capturedAt < retentionCutoff) {
+                      return true;
+                    }
+                    return false;
+                  });
+                  clipboardHistory_.push_back(std::move(item));
+                  std::sort(clipboardHistory_.begin(), clipboardHistory_.end(),
+                            [](const ClipboardEntry& a, const ClipboardEntry& b) {
+                              if (a.pinned != b.pinned) return a.pinned > b.pinned;
+                              if (a.capturedAt != b.capturedAt) {
+                                return a.capturedAt > b.capturedAt;
+                              }
+                              return _wtoi64(a.id.c_str()) > _wtoi64(b.id.c_str());
+                            });
+                  std::size_t unpinned = 0;
+                  std::erase_if(clipboardHistory_, [&](const ClipboardEntry& existing) {
+                    if (existing.pinned) return false;
+                    return ++unpinned > limit;
+                  });
+                  clipboardSerial_ = std::max<unsigned long long>(
+                      clipboardSerial_, static_cast<unsigned long long>(stored.id));
+                }
+                MarkSearchDataChanged();
+                if (visible_) {
+                  RequestSearch();
+                  InvalidateRect(hwnd_, nullptr, FALSE);
+                }
               }
             } else if constexpr (std::is_same_v<
                                      Event,
@@ -5260,8 +5479,10 @@ class FeatherCastApp : public feathercast::accessibility::Model {
                   clipboardSerial_ = serial;
                 }
                 MarkSearchDataChanged();
-                RequestSearch();
-                InvalidateRect(hwnd_, nullptr, FALSE);
+                if (visible_) {
+                  RequestSearch();
+                  InvalidateRect(hwnd_, nullptr, FALSE);
+                }
               }
             } else if constexpr (std::is_same_v<
                                      Event,
@@ -5273,6 +5494,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
           },
           std::move(queued));
     }
+    return persistence.more;
   }
 
   void ReportPersistenceFailure(const std::wstring& detail) {
@@ -5354,6 +5576,13 @@ class FeatherCastApp : public feathercast::accessibility::Model {
 
   void BeginScreenshotCapture(
       feathercast::ui::CaptureShortcutTarget target) {
+    EnterInteractiveScheduling();
+    if (systemPreferencesDirty_) RefreshSystemPreferences();
+    if (!EnsureCaptureWindows()) {
+      ShowTrayNotification(L"FeatherCast Screenshot",
+                           L"FeatherCast could not initialize its screenshot overlay.");
+      return;
+    }
     const auto scope = CaptureScopeFor(target);
     const auto source = scope == feathercast::capture::CaptureScope::Fullscreen
                             ? MonitorUnderPointerBounds()
@@ -5484,13 +5713,24 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     if (!CaptureUiController::CancelSelection(captureUiState_)) return;
     captureUiState_.selectionStart.reset();
     captureUiState_.selectionEnd.reset();
-    if (GetCapture() == captureSelectorHwnd_) ReleaseCapture();
-    ShowWindow(captureSelectorHwnd_, SW_HIDE);
-    ReleaseGlassSurface(captureSelectorSurface_, captureSelectorHwnd_);
+    if (captureSelectorHwnd_) {
+      if (GetCapture() == captureSelectorHwnd_) ReleaseCapture();
+      ShowWindow(captureSelectorHwnd_, SW_HIDE);
+      ReleaseGlassSurface(captureSelectorSurface_, captureSelectorHwnd_);
+    }
     UpdateBackgroundState();
   }
 
   void ShowCaptureSelector() {
+    EnterInteractiveScheduling();
+    if (systemPreferencesDirty_) RefreshSystemPreferences();
+    if (!EnsureCaptureWindows()) {
+      feathercast::ui::CaptureUiController::Fail(captureUiState_);
+      UpdateBackgroundState();
+      ShowTrayNotification(L"FeatherCast Capture",
+                           L"FeatherCast could not initialize its capture selector.");
+      return;
+    }
     const int left = GetSystemMetrics(SM_XVIRTUALSCREEN);
     const int top = GetSystemMetrics(SM_YVIRTUALSCREEN);
     const int width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
@@ -5517,11 +5757,14 @@ class FeatherCastApp : public feathercast::accessibility::Model {
   }
 
   bool ApplyCaptureWindowExclusion() {
+    if (!EnsureCaptureWindows()) return false;
     return feathercast::capture::ExcludeWindowFromCapture(
                recordingControlHwnd_) &&
            feathercast::capture::ExcludeWindowFromCapture(hwnd_) &&
-           feathercast::capture::ExcludeWindowFromCapture(settingsHwnd_) &&
-           feathercast::capture::ExcludeWindowFromCapture(volumeHwnd_);
+           (!settingsHwnd_ ||
+            feathercast::capture::ExcludeWindowFromCapture(settingsHwnd_)) &&
+           (!volumeHwnd_ ||
+            feathercast::capture::ExcludeWindowFromCapture(volumeHwnd_));
   }
 
   void PositionRecordingControls(
@@ -5559,6 +5802,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
   }
 
   void ShowRecordingControls() {
+    if (!EnsureCaptureWindows()) return;
     captureUiState_.controlFocusActive = false;
     feathercast::ui::CaptureUiController::SetControlFocus(captureUiState_, 0);
     feathercast::ui::CaptureUiController::SetControlHover(captureUiState_, -1);
@@ -5575,16 +5819,19 @@ class FeatherCastApp : public feathercast::accessibility::Model {
   }
 
   void HideRecordingControls() {
-    KillTimer(recordingControlHwnd_, TIMER_RECORDING_ELAPSED);
+    if (recordingControlHwnd_) KillTimer(recordingControlHwnd_, TIMER_RECORDING_ELAPSED);
     const bool wasVisible = recordingControlHwnd_ &&
                             IsWindowVisible(recordingControlHwnd_);
     captureUiState_.controlFocusActive = false;
+    UpdateKeyboardHook();
     if (wasVisible) {
       NotifyWinEvent(EVENT_OBJECT_HIDE, recordingControlHwnd_, OBJID_CLIENT, 1);
       NotifyWinEvent(EVENT_OBJECT_HIDE, recordingControlHwnd_, OBJID_CLIENT, 2);
     }
-    ShowWindow(recordingControlHwnd_, SW_HIDE);
-    ReleaseGlassSurface(recordingControlSurface_, recordingControlHwnd_);
+    if (recordingControlHwnd_) {
+      ShowWindow(recordingControlHwnd_, SW_HIDE);
+      ReleaseGlassSurface(recordingControlSurface_, recordingControlHwnd_);
+    }
     UpdateBackgroundState();
   }
 
@@ -6866,17 +7113,24 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     PAINTSTRUCT paint{};
     BeginPaint(captureSelectorHwnd_, &paint);
     BeginFrameMeasurement();
-    if (!EnsureRenderResources() ||
-        FAILED(CreateGlassSurface(captureSelectorSurface_,
-                                  captureSelectorHwnd_))) {
+    if (!EnsureRenderResources()) {
+      ScheduleRenderRecovery(L"capture-selector-resources", E_FAIL);
+      EndPaint(captureSelectorHwnd_, &paint);
+      return;
+    }
+    if (const HRESULT surface =
+            CreateGlassSurface(captureSelectorSurface_, captureSelectorHwnd_);
+        FAILED(surface)) {
+      ScheduleRenderRecovery(L"capture-selector-surface", surface);
       EndPaint(captureSelectorHwnd_, &paint);
       return;
     }
     ID2D1DeviceContext* dc = captureSelectorSurface_.dc.Get();
     SetActiveTarget(dc);
-    if (FAILED(EnsureBrushResources())) {
+    if (const HRESULT brushes = EnsureBrushResources(); FAILED(brushes)) {
       activeRT_ = nullptr;
       activeDC_.Reset();
+      ScheduleRenderRecovery(L"capture-selector-brushes", brushes);
       EndPaint(captureSelectorHwnd_, &paint);
       return;
     }
@@ -6947,17 +7201,24 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     PAINTSTRUCT paint{};
     BeginPaint(recordingControlHwnd_, &paint);
     BeginFrameMeasurement();
-    if (!EnsureRenderResources() ||
-        FAILED(CreateGlassSurface(recordingControlSurface_,
-                                  recordingControlHwnd_))) {
+    if (!EnsureRenderResources()) {
+      ScheduleRenderRecovery(L"recording-controls-resources", E_FAIL);
+      EndPaint(recordingControlHwnd_, &paint);
+      return;
+    }
+    if (const HRESULT surface =
+            CreateGlassSurface(recordingControlSurface_, recordingControlHwnd_);
+        FAILED(surface)) {
+      ScheduleRenderRecovery(L"recording-controls-surface", surface);
       EndPaint(recordingControlHwnd_, &paint);
       return;
     }
     ID2D1DeviceContext* dc = recordingControlSurface_.dc.Get();
     SetActiveTarget(dc);
-    if (FAILED(EnsureBrushResources())) {
+    if (const HRESULT brushes = EnsureBrushResources(); FAILED(brushes)) {
       activeRT_ = nullptr;
       activeDC_.Reset();
+      ScheduleRenderRecovery(L"recording-controls-brushes", brushes);
       EndPaint(recordingControlHwnd_, &paint);
       return;
     }
@@ -7064,7 +7325,10 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     const int previous = AccessibleFocusedChild(recordingControlHwnd_);
     feathercast::ui::CaptureUiController::SetControlFocus(captureUiState_,
                                                            index);
-    if (takeKeyboard) captureUiState_.controlFocusActive = true;
+    if (takeKeyboard) {
+      captureUiState_.controlFocusActive = true;
+      UpdateKeyboardHook();
+    }
     const int next = AccessibleFocusedChild(recordingControlHwnd_);
     if (previous != next && recordingControlHwnd_) {
       NotifyWinEvent(EVENT_OBJECT_FOCUS, recordingControlHwnd_, OBJID_CLIENT,
@@ -7086,6 +7350,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     }
     if (vk == 0) {
       captureUiState_.controlFocusActive = false;
+      UpdateKeyboardHook();
       if (recordingControlHwnd_) {
         NotifyWinEvent(EVENT_OBJECT_STATECHANGE, recordingControlHwnd_,
                        OBJID_CLIENT, 1);
@@ -7661,6 +7926,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
         if (feathercast::ui::CaptureUiController::RecordingControlsAvailable(
                 captureUiState_)) {
           captureUiState_.controlFocusActive = true;
+          UpdateKeyboardHook();
           NotifyWinEvent(EVENT_OBJECT_FOCUS, hwnd, OBJID_CLIENT,
                          captureUiState_.controlFocus + 1);
           InvalidateRect(hwnd, nullptr, FALSE);
@@ -7673,6 +7939,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
         if (captureUiState_.controlFocusActive &&
             reinterpret_cast<HWND>(wParam) != hwnd) {
           captureUiState_.controlFocusActive = false;
+          UpdateKeyboardHook();
           NotifyWinEvent(EVENT_OBJECT_FOCUS, hwnd, OBJID_CLIENT,
                          CHILDID_SELF);
           NotifyWinEvent(EVENT_OBJECT_STATECHANGE, hwnd, OBJID_CLIENT, 1);
@@ -7791,6 +8058,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
   LRESULT VolumeWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
       case WM_NCDESTROY:
+        feathercast::audio::SetDefaultOutputEndpointCacheEnabled(false);
         feathercast::accessibility::Disconnect(hwnd);
         CancelRenderRetry(hwnd);
         return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -7806,23 +8074,8 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       case WM_DWMCOLORIZATIONCOLORCHANGED:
       case WM_THEMECHANGED:
       case WM_SETTINGCHANGE:
-        RefreshSystemPreferences();
-        ApplySurfaceChrome(volumeHwnd_);
-        InvalidateRect(hwnd, nullptr, FALSE);
-        return 0;
       case WM_DISPLAYCHANGE:
-        RefreshSystemPreferences();
-        ApplySurfaceChrome(volumeHwnd_);
-        if (captureUiState_.phase ==
-                feathercast::ui::CapturePhase::SelectingScreenshot ||
-            captureUiState_.phase ==
-                feathercast::ui::CapturePhase::SelectingRecording) {
-          CancelCaptureSelection();
-        } else if (captureUiState_.phase !=
-                   feathercast::ui::CapturePhase::Idle) {
-          StopRecording();
-        }
-        InvalidateRect(hwnd, nullptr, FALSE);
+        // Handled once on the main window to avoid 3x theme.json reads per broadcast.
         return 0;
       case WM_PAINT:
         PaintVolumeControl();
@@ -7887,7 +8140,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
           volumeDragging_ = true;
           SetCapture(hwnd);
           SetVolumeFromTrack(x, width);
-        } else if (PointInRect(VolumeMuteHitRect(), x, y)) {
+        } else if (PointInRect(VolumeMuteHitRect(width), x, y)) {
           SetFocus(hwnd);
           SetVolumeFocusIndex(1);
           ToggleVolumeMute();
@@ -7905,8 +8158,8 @@ class FeatherCastApp : public feathercast::accessibility::Model {
           const float y = static_cast<float>(GET_Y_LPARAM(lParam)) / scale;
           const int hover = PointInRect(VolumeTrackHitRect(width), x, y)
                                 ? 0
-                                : (PointInRect(VolumeMuteHitRect(), x, y) ? 1
-                                                                           : -1);
+                                : (PointInRect(VolumeMuteHitRect(width), x, y) ? 1
+                                                                               : -1);
           if (hover != volumeHoverIndex_) {
             volumeHoverIndex_ = hover;
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -7992,9 +8245,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       case WM_THEMECHANGED:
       case WM_SETTINGCHANGE:
       case WM_DISPLAYCHANGE:
-        RefreshSystemPreferences();
-        ApplySurfaceChrome(settingsHwnd_);
-        InvalidateRect(hwnd, nullptr, FALSE);
+        // Handled once on the main window to avoid 3x theme.json reads per broadcast.
         return 0;
       case WM_MOVING:
       case WM_MOVE:
@@ -8124,12 +8375,16 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     return DefWindowProcW(hwnd, msg, wParam, lParam);
   }
 
+  bool EnsureDWriteFactory() {
+    if (dwriteFactory_) return true;
+    return SUCCEEDED(DWriteCreateFactory(
+        DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+        reinterpret_cast<IUnknown**>(dwriteFactory_.GetAddressOf())));
+  }
+
   bool InitializeFactories() {
-    if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
-                                   reinterpret_cast<IUnknown**>(dwriteFactory_.GetAddressOf())))) {
-      return false;
-    }
-    // The Direct3D/Direct2D/DirectComposition device stack is created lazily on first paint.
+    // DirectWrite, Direct3D, Direct2D, and DirectComposition are created lazily
+    // on first visible render so hidden startup maps zero graphics DLLs.
     return true;
   }
 
@@ -8282,12 +8537,12 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     ChangeWindowMessageFilterEx(hwnd_, WM_APP_WINKEY_TRIGGER, MSGFLT_ALLOW, nullptr);
     ChangeWindowMessageFilterEx(hwnd_, WM_BROKER_STATE_CHANGED, MSGFLT_ALLOW, nullptr);
     SetWindowPos(hwnd_, HWND_TOPMOST, -32000, -32000, width, WIN_HEIGHT, SWP_NOACTIVATE | SWP_HIDEWINDOW);
-    // DirectComposition retains smooth rounded edges and reveal motion.
-    ApplySurfaceChrome(hwnd_);
+    // Defer ApplySurfaceChrome (dwmapi.dll) until the overlay is first shown.
     return true;
   }
 
   bool CreateSettingsWindow() {
+    if (settingsHwnd_) return true;
     settingsHwnd_ = CreateWindowExW(
       WS_EX_APPWINDOW,
       kSettingsWindowClass,
@@ -8304,43 +8559,67 @@ class FeatherCastApp : public feathercast::accessibility::Model {
 
     if (!settingsHwnd_) return false;
     ApplySurfaceChrome(settingsHwnd_);
+    if (CaptureRecordingInProgress()) {
+      feathercast::capture::ExcludeWindowFromCapture(settingsHwnd_);
+    }
     return true;
   }
 
+  bool EnsureSettingsWindow() {
+    return settingsHwnd_ != nullptr || CreateSettingsWindow();
+  }
+
   bool CreateVolumeWindow() {
+    if (volumeHwnd_) return true;
     volumeHwnd_ = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         kVolumeWindowClass, L"FeatherCast Volume Control", WS_POPUP, -32000,
         -32000, VOLUME_WIDTH, VOLUME_HEIGHT, nullptr, nullptr, instance_, this);
     if (!volumeHwnd_) return false;
     ApplySurfaceChrome(volumeHwnd_);
+    if (CaptureRecordingInProgress()) {
+      feathercast::capture::ExcludeWindowFromCapture(volumeHwnd_);
+    }
     return true;
+  }
+
+  bool EnsureVolumeWindow() {
+    return volumeHwnd_ != nullptr || CreateVolumeWindow();
   }
 
   bool CreateCaptureWindows() {
-    captureSelectorHwnd_ = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
-        kCaptureSelectorWindowClass, L"FeatherCast Region Selection", WS_POPUP,
-        -32000, -32000, 1, 1, nullptr, nullptr, instance_, this);
-    if (!captureSelectorHwnd_) return false;
+    if (!captureSelectorHwnd_) {
+      captureSelectorHwnd_ = CreateWindowExW(
+          WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+          kCaptureSelectorWindowClass, L"FeatherCast Region Selection", WS_POPUP,
+          -32000, -32000, 1, 1, nullptr, nullptr, instance_, this);
+      if (!captureSelectorHwnd_) return false;
+    }
 
-    recordingControlHwnd_ = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-        kRecordingControlWindowClass, L"FeatherCast Recording Controls",
-        WS_POPUP, -32000, -32000,
-        feathercast::layout::DipToPixelsRounded(
-            feathercast::layout::RecordingPanelWidth(settings_.textSizePercent),
-            1.0f),
-        feathercast::layout::DipToPixelsRounded(
-            feathercast::layout::RecordingPanelHeight(settings_.textSizePercent),
-            1.0f),
-        nullptr, nullptr, instance_, this);
-    if (!recordingControlHwnd_) return false;
-    ApplyPanelChrome(recordingControlHwnd_);
+    if (!recordingControlHwnd_) {
+      recordingControlHwnd_ = CreateWindowExW(
+          WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+          kRecordingControlWindowClass, L"FeatherCast Recording Controls",
+          WS_POPUP, -32000, -32000,
+          feathercast::layout::DipToPixelsRounded(
+              feathercast::layout::RecordingPanelWidth(settings_.textSizePercent),
+              1.0f),
+          feathercast::layout::DipToPixelsRounded(
+              feathercast::layout::RecordingPanelHeight(settings_.textSizePercent),
+              1.0f),
+          nullptr, nullptr, instance_, this);
+      if (!recordingControlHwnd_) return false;
+      ApplyPanelChrome(recordingControlHwnd_);
+    }
     return true;
   }
 
+  bool EnsureCaptureWindows() {
+    return (captureSelectorHwnd_ && recordingControlHwnd_) || CreateCaptureWindows();
+  }
+
   void ReleaseComResources() {
+    feathercast::audio::SetDefaultOutputEndpointCacheEnabled(false);
     DiscardGlassDevice();
     ResetTextFormats();
     dwriteFactory_.Reset();
@@ -8452,6 +8731,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     photoTileClip_.Reset();
     photoTileClipWidth_ = 0.0f;
     photoTileClipHeight_ = 0.0f;
+    resultIconStroke_.Reset();
     for (auto& brush : brushPool_) brush.Reset();
     brushPoolNext_ = 0;
     ClearTextLayoutCache();
@@ -8915,6 +9195,8 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     centerFormat_.Reset();
     emojiFormat_.Reset();
     volumeValueFormat_.Reset();
+    settingsSectionFormat_.Reset();
+    settingsSectionFormatSource_.Reset();
     screenshotAnnotationTextFormat_.Reset();
     screenshotAnnotationTextFormatSize_ = 0.0f;
     screenshotAnnotationTextFormatScale_ = 0.0f;
@@ -8933,6 +9215,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
   }
 
   void RefreshSystemPreferences() {
+    systemPreferencesDirty_ = false;
     theme_ = feathercast::theme::LoadTheme(ThemePath());
     HIGHCONTRASTW contrast{sizeof(contrast)};
     highContrast_ = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
@@ -8991,7 +9274,8 @@ class FeatherCastApp : public feathercast::accessibility::Model {
   }
 
   void EnsureTextFormats() {
-    if (!dwriteFactory_ || inputFormat_) return;
+    if (inputFormat_) return;
+    if (!EnsureDWriteFactory()) return;
     const float textScale = static_cast<float>(
         feathercast::settings::ClampTextSizePercent(
             settings_.textSizePercent)) /
@@ -9124,7 +9408,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
 
   IDWriteTextFormat* ScreenshotAnnotationTextFormat(
       const feathercast::screenshot::Annotation& annotation) {
-    if (!dwriteFactory_) return bodyFormat_.Get();
+    if (!EnsureDWriteFactory()) return bodyFormat_.Get();
     const float scale = GetWindowScale(captureSelectorHwnd_);
     const std::wstring family = annotation.fontFamily.empty()
                                     ? theme_.fontFamily
@@ -9204,11 +9488,45 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     return hookThread_.Start(StaticKeyboardProc);
   }
 
+  bool NeedsKeyboardHook() const {
+    if (recording_) return true;
+    if (feathercast::ui::CaptureUiController::RecordingControlsEnabled(
+            captureUiState_)) {
+      return true;
+    }
+    if (IsExclusiveWinShortcut(shortcut_)) {
+      if (!g_inputBrokerConnected.load(std::memory_order_relaxed)) return true;
+    } else if (shortcut_.valid &&
+               ShouldHandleInLowLevelHook(shortcut_, hotKeyRegistered_)) {
+      return true;
+    }
+    const auto captureSpecs = CaptureShortcutSpecs();
+    for (std::size_t index = 0; index < captureSpecs.size(); ++index) {
+      const auto& spec = *captureSpecs[index];
+      if (spec.display.empty() || spec.display == L"none") continue;
+      if (IsExclusiveWinShortcut(spec) ||
+          ShouldHandleInLowLevelHook(spec, captureHotKeyRegistered_[index])) {
+        return true;
+      }
+    }
+    if (!HasConfiguredPrintScreenShortcut() && !printScreenHotKeyRegistered_) {
+      return true;
+    }
+    return false;
+  }
+
   void UpdateKeyboardHook() {
     PublishHookConfig();
-    // The local hook always runs: bare Print Screen is the built-in region
-    // screenshot shortcut, and the hook also serves shortcut recording and
-    // capture chords while the InputBroker handles the solo Win key.
+    if (!NeedsKeyboardHook()) {
+      hookThread_.Stop();
+      hookModifierKeys_ = {};
+      hookModifiers_ = {};
+      hookPrintScreenPressed_ = false;
+      hookWinDown_.store(false, std::memory_order_relaxed);
+      g_winKeyDown.store(false, std::memory_order_relaxed);
+      g_win = {};
+      return;
+    }
     if (!InstallHook()) {
       SetSettingsStatus(StatusSeverity::Error, L"Could not activate the keyboard shortcut hook.");
       if (!hookFailureNotified_) {
@@ -9224,21 +9542,67 @@ class FeatherCastApp : public feathercast::accessibility::Model {
 
   // Hook thread.
   void SetHookModifier(UINT vk, bool pressed) {
-    const UINT generic = GenericModifier(vk);
-    if (generic == VK_CONTROL) hookModifiers_.ctrl = pressed;
-    else if (generic == VK_MENU) hookModifiers_.alt = pressed;
-    else if (generic == VK_SHIFT) hookModifiers_.shift = pressed;
-    else if (generic == VK_LWIN) {
-      hookModifiers_.win = pressed;
-      hookWinDown_.store(pressed, std::memory_order_relaxed);
-    }
+    if (vk == VK_LCONTROL) hookModifierKeys_.lctrl = pressed;
+    else if (vk == VK_RCONTROL) hookModifierKeys_.rctrl = pressed;
+    else if (vk == VK_CONTROL) hookModifierKeys_.lctrl = hookModifierKeys_.rctrl = pressed;
+    else if (vk == VK_LMENU) hookModifierKeys_.lalt = pressed;
+    else if (vk == VK_RMENU) hookModifierKeys_.ralt = pressed;
+    else if (vk == VK_MENU) hookModifierKeys_.lalt = hookModifierKeys_.ralt = pressed;
+    else if (vk == VK_LSHIFT) hookModifierKeys_.lshift = pressed;
+    else if (vk == VK_RSHIFT) hookModifierKeys_.rshift = pressed;
+    else if (vk == VK_SHIFT) hookModifierKeys_.lshift = hookModifierKeys_.rshift = pressed;
+    else if (vk == VK_LWIN) hookModifierKeys_.lwin = pressed;
+    else if (vk == VK_RWIN) hookModifierKeys_.rwin = pressed;
+    hookModifiers_.ctrl = hookModifierKeys_.lctrl || hookModifierKeys_.rctrl;
+    hookModifiers_.alt = hookModifierKeys_.lalt || hookModifierKeys_.ralt;
+    hookModifiers_.shift = hookModifierKeys_.lshift || hookModifierKeys_.rshift;
+    hookModifiers_.win = hookModifierKeys_.lwin || hookModifierKeys_.rwin;
+    hookWinDown_.store(hookModifiers_.win, std::memory_order_relaxed);
+  }
+
+  // Hook thread: clear any modifier whose key-up was missed on a secure desktop.
+  void SyncHookModifiersFromSystem() {
+    if (hookModifierKeys_.lctrl && (GetAsyncKeyState(VK_LCONTROL) & 0x8000) == 0) hookModifierKeys_.lctrl = false;
+    if (hookModifierKeys_.rctrl && (GetAsyncKeyState(VK_RCONTROL) & 0x8000) == 0) hookModifierKeys_.rctrl = false;
+    if (hookModifierKeys_.lalt && (GetAsyncKeyState(VK_LMENU) & 0x8000) == 0) hookModifierKeys_.lalt = false;
+    if (hookModifierKeys_.ralt && (GetAsyncKeyState(VK_RMENU) & 0x8000) == 0) hookModifierKeys_.ralt = false;
+    if (hookModifierKeys_.lshift && (GetAsyncKeyState(VK_LSHIFT) & 0x8000) == 0) hookModifierKeys_.lshift = false;
+    if (hookModifierKeys_.rshift && (GetAsyncKeyState(VK_RSHIFT) & 0x8000) == 0) hookModifierKeys_.rshift = false;
+    if (hookModifierKeys_.lwin && (GetAsyncKeyState(VK_LWIN) & 0x8000) == 0) hookModifierKeys_.lwin = false;
+    if (hookModifierKeys_.rwin && (GetAsyncKeyState(VK_RWIN) & 0x8000) == 0) hookModifierKeys_.rwin = false;
+    hookModifiers_.ctrl = hookModifierKeys_.lctrl || hookModifierKeys_.rctrl;
+    hookModifiers_.alt = hookModifierKeys_.lalt || hookModifierKeys_.ralt;
+    hookModifiers_.shift = hookModifierKeys_.lshift || hookModifierKeys_.rshift;
+    hookModifiers_.win = hookModifierKeys_.lwin || hookModifierKeys_.rwin;
+    hookWinDown_.store(hookModifiers_.win, std::memory_order_relaxed);
+  }
+
+  void UnregisterPrintScreenHotKey() {
+    if (!printScreenHotKeyRegistered_) return;
+    if (hwnd_) UnregisterHotKey(hwnd_, HOTKEY_PRINTSCREEN);
+    printScreenHotKeyRegistered_ = false;
+  }
+
+  void SyncPrintScreenHotKey() {
+    UnregisterPrintScreenHotKey();
+    if (!hwnd_ || HasConfiguredPrintScreenShortcut()) return;
+    printScreenHotKeyRegistered_ =
+        RegisterHotKey(hwnd_, HOTKEY_PRINTSCREEN, MOD_NOREPEAT, VK_SNAPSHOT) !=
+        FALSE;
   }
 
   bool RegisterShortcutHotKey() {
     UnregisterShortcutHotKey();
-    g_isExclusiveWinShortcut.store(IsExclusiveWinShortcut(shortcut_), std::memory_order_release);
-    UpdateBrokerShortcut();
-    if (IsExclusiveWinShortcut(shortcut_)) {
+    const bool exclusiveWin = IsExclusiveWinShortcut(shortcut_);
+    g_isExclusiveWinShortcut.store(exclusiveWin, std::memory_order_release);
+    if (exclusiveWin) {
+      if (hwnd_) StartInputBrokerClient(hwnd_);
+      UpdateBrokerShortcut();
+    } else {
+      StopInputBrokerClient();
+    }
+    SyncPrintScreenHotKey();
+    if (exclusiveWin) {
       UpdateKeyboardHook();
       return g_inputBrokerConnected.load(std::memory_order_relaxed) ||
              hookThread_.IsRunning();
@@ -9263,10 +9627,10 @@ class FeatherCastApp : public feathercast::accessibility::Model {
   bool CanActivateShortcut(const ShortcutSpec& candidate) const {
     if (candidate.display.empty() || candidate.display == L"none") return true;
     if (IsExclusiveWinShortcut(candidate)) {
-      return g_inputBrokerConnected.load(std::memory_order_relaxed) || hookThread_.IsRunning();
+      return true;
     }
     const auto hotKey = ToHotKeySpec(candidate);
-    if (!hotKey.supported) return hookThread_.IsRunning();
+    if (!hotKey.supported) return true;
     if (!hwnd_) return false;
     const bool registered =
         RegisterHotKey(hwnd_, HOTKEY_VALIDATE_SHORTCUT, hotKey.modifiers, hotKey.vk) != FALSE;
@@ -9335,6 +9699,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
                                   hotKey.vk) != FALSE;
       ready = ready && captureHotKeyRegistered_[index];
     }
+    SyncPrintScreenHotKey();
     UpdateKeyboardHook();
     return ready || hookThread_.IsRunning();
   }
@@ -9347,6 +9712,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       }
       captureHotKeyRegistered_[index] = false;
     }
+    UnregisterPrintScreenHotKey();
     PublishHookConfig();
   }
 
@@ -9536,6 +9902,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     if (result.canceled) {
       feathercast::ui::SettingsController::CancelShortcutRecording(
           settingsState_);
+      UpdateKeyboardHook();
       RepaintWindow(settingsHwnd_);
     } else if (result.done) {
       if (recordingCaptureShortcut_ >= 0) {
@@ -9706,7 +10073,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
   void LoadPersistentState() {
     const auto state = persistence_.LoadStorageForStartup(
         FileIndexLimit(), ClipboardHistoryLimit(), false,
-        settings_.clipboardRetentionDays);
+        settings_.clipboardRetentionDays, settings_.clipboardHistoryEnabled);
     if (!state.opened) {
       const auto& error = state.error;
       const std::wstring detail =
@@ -9751,7 +10118,10 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     const uint64_t generation = ++discoveryGeneration_;
     discoveryFailed_ = false;
     // Already loaded apps remain usable while their replacement is scanned.
-    PostMessageW(hwnd_, WM_REBUILD_RESULTS, 0, 0);
+    if (visible_) PostMessageW(hwnd_, WM_REBUILD_RESULTS, 0, 0);
+    if (!deferLiveDiscovery_.load(std::memory_order_acquire)) {
+      RegisterShellChangeNotifications();
+    }
     if (!skipFileIndexOnce && settingsHwnd_ && IsWindowVisible(settingsHwnd_) &&
         settings_.fileIndexEnabled &&
         (!settingsStatus_ ||
@@ -9830,12 +10200,14 @@ class FeatherCastApp : public feathercast::accessibility::Model {
 
   void ApplyLoadedFileIndex(
       std::vector<feathercast::storage::FileIndexEntry> entries,
-      std::uint64_t generation) {
+      std::uint64_t /*generation*/) {
     fileIndexLoadPending_ = false;
     fileIndexProjectionPending_ = true;
-    fileIndexProjectionGeneration_ = generation;
+    // Always allocate a dedicated monotonic projection generation so load and
+    // merge generations from separate counters can never alias or step back.
+    const std::uint64_t projectionGeneration = ++fileIndexProjectionGeneration_;
     if (!fileSearchService_.UpdateStorageFilesAsync(std::move(entries),
-                                                    generation)) {
+                                                    projectionGeneration)) {
       fileIndexProjectionPending_ = false;
       ReportBackgroundFailure(L"The file index projection worker is unavailable.");
     }
@@ -9880,15 +10252,45 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       const DiscoveryRequest& request, std::stop_token stopToken) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     const auto cachePath = LocalDataPath() / L"apps-cache.bin";
-    std::string restoredCatalog;
+    const bool cacheOnlyAllowed =
+        deferLiveDiscovery_.exchange(false, std::memory_order_acq_rel);
+    constexpr std::size_t kCacheHeaderBytes = 8 + sizeof(long long);
+    std::string rawCacheBytes;
     if (request.allowCache) {
-      auto cached = feathercast::discovery_cache::Load(
-          cachePath, static_cast<long long>(std::time(nullptr)));
+      const long long now = static_cast<long long>(std::time(nullptr));
+      std::ifstream file(cachePath, std::ios::binary | std::ios::ate);
+      if (file) {
+        const auto size = file.tellg();
+        if (size > 0 &&
+            size <= static_cast<std::streamoff>(
+                        feathercast::discovery_cache::kMaxBytes)) {
+          rawCacheBytes.resize(static_cast<std::size_t>(size));
+          file.seekg(0);
+          if (!file.read(rawCacheBytes.data(),
+                         static_cast<std::streamsize>(rawCacheBytes.size()))) {
+            rawCacheBytes.clear();
+          }
+        }
+      }
+      auto cached = rawCacheBytes.empty()
+                        ? std::nullopt
+                        : feathercast::discovery_cache::Decode(rawCacheBytes, now);
       if (cached && !cached->empty() &&
           !DiscoveryCanceled(stopToken, request.generation)) {
-        restoredCatalog = feathercast::discovery_cache::Encode(*cached, 0);
+        // On hidden startup, any valid cached catalog defers the full COM/Shell
+        // AppsFolder scan until the first interactive open so login stays free
+        // of Shell/WinRT/IE DLLs and threads.
+        if (cacheOnlyAllowed) {
+          deferredLiveDiscoveryNeeded_.store(true, std::memory_order_release);
+          DiscoveryResult result;
+          result.generation = request.generation;
+          result.apps = std::move(*cached);
+          return result;
+        }
         discoveryEvents_.Push(
             DiscoveryResult{request.generation, std::move(*cached)});
+      } else {
+        rawCacheBytes.clear();
       }
     }
     if (DiscoveryCanceled(stopToken, request.generation)) return std::nullopt;
@@ -9902,15 +10304,22 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     if (apps->empty()) {
       throw std::runtime_error("The Windows app catalog is not ready");
     }
-    // A scan that matches the restored cache changes nothing, so skip the
-    // second snapshot rebuild and cache write at login.
-    if (!restoredCatalog.empty() &&
-        feathercast::discovery_cache::Encode(*apps, 0) == restoredCatalog) {
+    // Encode once, comparing the catalog payload after the 16-byte magic+time
+    // header against the on-disk cache so an unchanged scan skips both a second
+    // encode and a cache write.
+    const std::string encoded = feathercast::discovery_cache::Encode(
+        *apps, static_cast<long long>(std::time(nullptr)));
+    if (rawCacheBytes.size() == encoded.size() &&
+        encoded.size() >= kCacheHeaderBytes &&
+        std::memcmp(rawCacheBytes.data() + kCacheHeaderBytes,
+                    encoded.data() + kCacheHeaderBytes,
+                    encoded.size() - kCacheHeaderBytes) == 0) {
       return std::nullopt;
     }
-
-    feathercast::discovery_cache::Save(
-        cachePath, *apps, static_cast<long long>(std::time(nullptr)));
+    if (encoded.size() <= feathercast::discovery_cache::kMaxBytes) {
+      (void)feathercast::filesystem_semantics::ReplaceFileDurably(cachePath,
+                                                                  encoded);
+    }
 
     DiscoveryResult result;
     result.generation = request.generation;
@@ -9920,6 +10329,8 @@ class FeatherCastApp : public feathercast::accessibility::Model {
 
   void OnDiscoveryCompleted(DiscoveryResult result) {
     if (!discoveryService_.IsCurrent(result.generation)) return;
+    const bool deferredLive =
+        deferredLiveDiscoveryNeeded_.exchange(false, std::memory_order_acq_rel);
     {
       std::lock_guard lock(dataMutex_);
       apps_ = std::move(result.apps);
@@ -9927,13 +10338,26 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     appsReady_.store(true, std::memory_order_release);
     discoveryFailed_ = false;
     MarkSearchDataChanged();
-    RequestSearch();
-    InvalidateRect(hwnd_, nullptr, FALSE);
+    if (visible_) {
+      RequestSearch();
+      InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+    if (deferredLive) {
+      if (backgroundInteractive_) {
+        StartAppDiscovery();
+      } else {
+        appDiscoveryRefreshPending_ = true;
+      }
+    }
     if (settingsStatus_ &&
-        settingsStatus_->severity == StatusSeverity::Progress &&
-        settingsStatus_->text.find(L"index") != std::wstring::npos) {
-      SetSettingsStatus(StatusSeverity::Success,
-                        L"Apps refreshed; file indexing continues in the background.");
+        settingsStatus_->severity == StatusSeverity::Progress) {
+      if (settingsStatus_->text.find(L"index") != std::wstring::npos) {
+        SetSettingsStatus(StatusSeverity::Success,
+                          L"Apps refreshed; file indexing continues in the background.");
+      } else if (settingsStatus_->text.find(L"icon cache") != std::wstring::npos) {
+        SetSettingsStatus(StatusSeverity::Success,
+                          L"Icon cache cleared and apps refreshed.");
+      }
     }
   }
 
@@ -10059,8 +10483,9 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       updateProgressShown_ = true;
       SetSettingsStatus(StatusSeverity::Progress, L"Checking for updates...");
     }
+    // Defer persisting lastUpdateAttempt until OnUpdateReady so a single
+    // check writes settings.json once instead of flushing twice.
     settings_.lastUpdateAttempt = UnixNow();
-    PersistSettings();
     const std::wstring dismissedVersion = settings_.dismissedUpdateVersion;
 
     AppendUpdateLog(manual ? L"Manual update check started" : L"Automatic update check started");
@@ -10294,8 +10719,10 @@ class FeatherCastApp : public feathercast::accessibility::Model {
   void OnUpdateReady(UpdateTaskResult result) {
     AppendUpdateLog(result.message);
     ClearUpdateProgress();
-    if (result.kind == UpdateTaskKind::Check && result.status != UpdateTaskStatus::Error) {
-      settings_.lastUpdateCheck = UnixNow();
+    if (result.kind == UpdateTaskKind::Check) {
+      if (result.status != UpdateTaskStatus::Error) {
+        settings_.lastUpdateCheck = UnixNow();
+      }
       PersistSettings();
     }
 
@@ -10404,14 +10831,10 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     std::map<std::wstring, size_t> identities;
 
     // Canonicalizing touches the disk, so each distinct path is resolved once
-    // per discovery run.
-    std::unordered_map<std::wstring, std::wstring> canonicalKeys;
+    // per discovery run and shared with ShouldMergeApps.
+    feathercast::discovery::CanonicalPathCache canonicalKeys;
     auto canonicalPathKey = [&canonicalKeys](const std::wstring& path) {
-      auto [found, inserted] = canonicalKeys.try_emplace(path);
-      if (inserted) {
-        found->second = feathercast::discovery::CanonicalPathKey(path);
-      }
-      return found->second;
+      return feathercast::discovery::CanonicalPathKey(path, &canonicalKeys);
     };
 
     auto pathIsInside = [](const std::wstring& child,
@@ -10445,7 +10868,8 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       for (const auto& identity : candidateIdentities) {
         if (const auto found = identities.find(identity);
             found != identities.end()) {
-          if (feathercast::discovery::ShouldMergeApps(apps[found->second], entry)) {
+          if (feathercast::discovery::ShouldMergeApps(
+                  apps[found->second], entry, &canonicalKeys)) {
             foundIndex = found->second;
             break;
           }
@@ -10455,7 +10879,8 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       if (!foundIndex) {
         const std::wstring nameKey = L"name:" + NameKey(entry.name);
         if (const auto found = identities.find(nameKey); found != identities.end()) {
-          if (feathercast::discovery::ShouldMergeApps(apps[found->second], entry)) {
+          if (feathercast::discovery::ShouldMergeApps(
+                  apps[found->second], entry, &canonicalKeys)) {
             foundIndex = found->second;
           }
         }
@@ -10756,29 +11181,41 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     auto items = feathercast::commands::BuildCommandItems(settings.commandAliases);
     const bool hibernateAllowed = IsPwrHibernateAllowed() != FALSE;
     std::erase_if(items, [&](const DisplayItem& item) {
-      return item.command == CommandKind::Hibernate && !hibernateAllowed;
+      return item.CommandKindValue() == CommandKind::Hibernate && !hibernateAllowed;
     });
     if (keepAwake_.load(std::memory_order_acquire)) {
       for (auto& item : items) {
-        if (item.command != CommandKind::KeepAwake) continue;
-        item.commandName = L"Turn Off Keep Awake";
+        if (item.CommandKindValue() != CommandKind::KeepAwake) continue;
+        item.MutableCommand().name = L"Turn Off Keep Awake";
         item.commandDetail = L"On · the PC and display stay awake until turned off";
       }
     }
     return items;
   }
 
+  std::vector<AppEntry> EnsureSystemFolders() {
+    std::lock_guard lock(dataMutex_);
+    if (!systemFoldersLoaded_) {
+      systemFolders_ = SystemFolderEntries();
+      systemFoldersLoaded_ = true;
+    }
+    return systemFolders_;
+  }
+
   std::vector<DisplayItem> ActionsFor(const DisplayItem& target) {
-    if (target.timerRequest) return feathercast::timers::Actions(timerState_, target.timerRequest->id);
-    if (!target.settingId.empty()) return {};
-    if (target.isPhone) return PhoneActions(target.phone);
-    if (target.isAction && target.action == ActionKind::ManageHiddenApps) {
+    if (const auto* timer = target.TimerRequest()) {
+      return feathercast::timers::Actions(timerState_, timer->id);
+    }
+    if (target.HasSetting()) return {};
+    if (const auto* phone = target.TryPhone()) return PhoneActions(*phone);
+    if (target.IsAction() && target.ActionKindValue() == ActionKind::ManageHiddenApps) {
       std::vector<AppEntry> apps;
       {
         std::lock_guard lock(dataMutex_);
         apps = apps_;
       }
-      apps.insert(apps.end(), systemFolders_.begin(), systemFolders_.end());
+      const auto folders = EnsureSystemFolders();
+      apps.insert(apps.end(), folders.begin(), folders.end());
       return feathercast::commands::BuildHiddenAppActions(apps, settings_);
     }
     return feathercast::commands::BuildActions(target, settings_);
@@ -10788,12 +11225,12 @@ class FeatherCastApp : public feathercast::accessibility::Model {
                                      std::wstring detail,
                                      ActionTarget target) {
     DisplayItem item;
-    item.isAction = true;
-    item.action = kind;
-    item.commandKeywords = {label, detail};
-    item.commandName = std::move(label);
+    auto& act = item.MutableAction();
+    act.action = kind;
+    act.keywords = {label, detail};
+    act.name = std::move(label);
     item.commandDetail = std::move(detail);
-    item.actionTarget = std::move(target);
+    act.target = std::move(target);
     return item;
   }
 
@@ -10894,27 +11331,27 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     const long long now = UnixNowMs();
     auto make = [](PhoneItemKind kind) {
       DisplayItem item;
-      item.isPhone = true;
-      item.phone.kind = kind;
+      item.MutablePhone().kind = kind;
       return item;
     };
     if (view == BrowseView::PhoneNotifications) {
       for (const auto& stored : phoneStore_.Notifications()) {
         const auto& info = stored.info;
         DisplayItem item = make(PhoneItemKind::Notification);
-        item.phone.id = Utf8ToWide(info.key);
-        item.phone.appName = Utf8ToWide(info.appName.empty() ? info.app : info.appName);
-        item.phone.title = SingleLinePreview(Utf8ToWide(info.title), 160);
-        item.phone.text = Utf8ToWide(info.text);
-        if (item.phone.title.empty()) {
-          item.phone.title = SingleLinePreview(item.phone.text, 160);
-          if (item.phone.title.empty()) item.phone.title = item.phone.appName;
+        auto& phone = item.MutablePhone();
+        phone.id = Utf8ToWide(info.key);
+        phone.appName = Utf8ToWide(info.appName.empty() ? info.app : info.appName);
+        phone.title = SingleLinePreview(Utf8ToWide(info.title), 160);
+        phone.text = Utf8ToWide(info.text);
+        if (phone.title.empty()) {
+          phone.title = SingleLinePreview(phone.text, 160);
+          if (phone.title.empty()) phone.title = phone.appName;
         }
-        item.phone.time = info.time;
-        item.phone.hasImage = stored.icon != nullptr;
-        std::wstring detail = item.phone.appName;
-        const std::wstring body = SingleLinePreview(item.phone.text, 140);
-        if (!body.empty() && body != item.phone.title) {
+        phone.time = info.time;
+        phone.hasImage = stored.icon != nullptr;
+        std::wstring detail = phone.appName;
+        const std::wstring body = SingleLinePreview(phone.text, 140);
+        if (!body.empty() && body != phone.title) {
           detail += (detail.empty() ? L"" : L" · ") + body;
         }
         const std::wstring ago = PhoneTimeAgo(info.time, now);
@@ -10925,21 +11362,23 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     } else if (view == BrowseView::PhonePhotos) {
       for (const auto& stored : phoneStore_.Photos()) {
         DisplayItem item = make(PhoneItemKind::Photo);
-        item.phone.id = Utf8ToWide(stored.info.id);
-        item.phone.title = Utf8ToWide(stored.info.name);
-        item.phone.time = stored.info.time;
-        item.phone.hasImage = stored.thumb != nullptr;
-        item.phone.downloading = stored.downloading;
+        auto& phone = item.MutablePhone();
+        phone.id = Utf8ToWide(stored.info.id);
+        phone.title = Utf8ToWide(stored.info.name);
+        phone.time = stored.info.time;
+        phone.hasImage = stored.thumb != nullptr;
+        phone.downloading = stored.downloading;
         item.commandDetail = PhoneTimeAgo(stored.info.time, now);
         items.push_back(std::move(item));
       }
     } else if (view == BrowseView::PhoneClipboard) {
       for (const auto& stored : phoneStore_.Clips()) {
         DisplayItem item = make(PhoneItemKind::Clip);
-        item.phone.id = std::to_wstring(stored.serial);
-        item.phone.text = Utf8ToWide(stored.text);
-        item.phone.title = SingleLinePreview(item.phone.text);
-        item.phone.time = stored.time;
+        auto& phone = item.MutablePhone();
+        phone.id = std::to_wstring(stored.serial);
+        phone.text = Utf8ToWide(stored.text);
+        phone.title = SingleLinePreview(phone.text);
+        phone.time = stored.time;
         item.commandDetail = L"Phone clipboard";
         const std::wstring ago = PhoneTimeAgo(stored.time, now);
         if (!ago.empty()) item.commandDetail += L" · " + ago;
@@ -10950,21 +11389,25 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       if (!media.active) return items;
       const std::wstring appName = Utf8ToWide(media.appName.empty() ? media.app : media.appName);
       DisplayItem playing = make(PhoneItemKind::Media);
-      playing.phone.id = L"now";
-      playing.phone.title = media.title.empty() ? appName : Utf8ToWide(media.title);
-      playing.phone.text = Utf8ToWide(media.artist);
-      playing.phone.appName = appName;
-      playing.phone.hasImage = phoneStore_.MediaArt() != nullptr && !phoneArtKey_.empty();
-      playing.phone.imageKey = phoneArtKey_;
-      std::wstring detail = media.playing ? L"Playing" : L"Paused";
-      if (!playing.phone.text.empty()) detail += L" · " + playing.phone.text;
-      if (!appName.empty()) detail += L" · " + appName;
-      playing.commandDetail = std::move(detail);
+      {
+        auto& phone = playing.MutablePhone();
+        phone.id = L"now";
+        phone.title = media.title.empty() ? appName : Utf8ToWide(media.title);
+        phone.text = Utf8ToWide(media.artist);
+        phone.appName = appName;
+        phone.hasImage = phoneStore_.MediaArt() != nullptr && !phoneArtKey_.empty();
+        phone.imageKey = phoneArtKey_;
+        std::wstring detail = media.playing ? L"Playing" : L"Paused";
+        if (!phone.text.empty()) detail += L" · " + phone.text;
+        if (!appName.empty()) detail += L" · " + appName;
+        playing.commandDetail = std::move(detail);
+      }
       items.push_back(std::move(playing));
       auto control = [&](const wchar_t* id, std::wstring title, std::wstring detail) {
         DisplayItem item = make(PhoneItemKind::Media);
-        item.phone.id = id;
-        item.phone.title = std::move(title);
+        auto& phone = item.MutablePhone();
+        phone.id = id;
+        phone.title = std::move(title);
         item.commandDetail = std::move(detail);
         items.push_back(std::move(item));
       };
@@ -10981,22 +11424,24 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       const std::wstring typed = Trim(query_);
       if (LooksLikePhoneNumber(typed)) {
         DisplayItem item = make(PhoneItemKind::Compose);
-        item.phone.id = L"new:" + typed;
-        item.phone.title = L"New message to " + typed;
-        item.phone.text = typed;
+        auto& phone = item.MutablePhone();
+        phone.id = L"new:" + typed;
+        phone.title = L"New message to " + typed;
+        phone.text = typed;
         item.commandDetail = L"Start a new text message";
         items.push_back(std::move(item));
       }
       for (const auto& thread : phoneStore_.SmsThreads()) {
         DisplayItem item = make(PhoneItemKind::SmsThread);
-        item.phone.id = Utf8ToWide(thread.thread);
+        auto& phone = item.MutablePhone();
+        phone.id = Utf8ToWide(thread.thread);
         const std::wstring address = Utf8ToWide(thread.address);
-        item.phone.title = thread.name.empty() ? address : Utf8ToWide(thread.name);
-        item.phone.text = Utf8ToWide(thread.snippet);
-        item.phone.appName = address;
-        item.phone.time = thread.time;
+        phone.title = thread.name.empty() ? address : Utf8ToWide(thread.name);
+        phone.text = Utf8ToWide(thread.snippet);
+        phone.appName = address;
+        phone.time = thread.time;
         std::wstring detail = thread.unread ? L"Unread · " : L"";
-        detail += SingleLinePreview(item.phone.text, 120);
+        detail += SingleLinePreview(phone.text, 120);
         const std::wstring ago = PhoneTimeAgo(thread.time, now);
         if (!ago.empty()) detail += L" · " + ago;
         item.commandDetail = std::move(detail);
@@ -11008,18 +11453,22 @@ class FeatherCastApp : public feathercast::accessibility::Model {
                                   ? Utf8ToWide(phoneCompose_.address)
                                   : phoneCompose_.name;
       DisplayItem compose = make(PhoneItemKind::Compose);
-      compose.phone.id = L"sms";
-      compose.phone.title = draft.empty() ? L"Type a message to " + to
-                                          : L"Send \u201c" + SingleLinePreview(draft, 80) + L"\u201d";
+      {
+        auto& phone = compose.MutablePhone();
+        phone.id = L"sms";
+        phone.title = draft.empty() ? L"Type a message to " + to
+                                    : L"Send \u201c" + SingleLinePreview(draft, 80) + L"\u201d";
+      }
       compose.commandDetail = L"Text message to " + to;
       items.push_back(std::move(compose));
       const auto& messages = phoneStore_.SmsMessages();
       for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
         DisplayItem item = make(PhoneItemKind::SmsMessage);
-        item.phone.id = Utf8ToWide(it->message.id);
-        item.phone.text = Utf8ToWide(it->message.body);
-        item.phone.title = SingleLinePreview(item.phone.text, 160);
-        item.phone.time = it->message.time;
+        auto& phone = item.MutablePhone();
+        phone.id = Utf8ToWide(it->message.id);
+        phone.text = Utf8ToWide(it->message.body);
+        phone.title = SingleLinePreview(phone.text, 160);
+        phone.time = it->message.time;
         std::wstring detail = it->message.outgoing ? L"You" : to;
         if (it->failed) detail += L" · Not sent";
         else if (it->pending) detail += L" · Sending...";
@@ -11032,20 +11481,22 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       const std::string& path = phoneStore_.FilesPath();
       if (path != "/") {
         DisplayItem up = make(PhoneItemKind::File);
-        up.phone.id = Utf8ToWide(feathercast::phone::RemotePathParent(path));
-        up.phone.title = L"..";
-        up.phone.directory = true;
+        auto& phone = up.MutablePhone();
+        phone.id = Utf8ToWide(feathercast::phone::RemotePathParent(path));
+        phone.title = L"..";
+        phone.directory = true;
         up.commandDetail = L"Parent folder · Backspace";
         items.push_back(std::move(up));
       }
       for (const auto& file : phoneStore_.Files()) {
         DisplayItem item = make(PhoneItemKind::File);
+        auto& phone = item.MutablePhone();
         const std::string full = feathercast::phone::RemotePathJoin(path, file.name);
-        item.phone.id = Utf8ToWide(full);
-        item.phone.title = Utf8ToWide(file.name);
-        item.phone.directory = file.directory;
-        item.phone.time = file.time;
-        item.phone.downloading = phoneStore_.FileDownloading(full);
+        phone.id = Utf8ToWide(full);
+        phone.title = Utf8ToWide(file.name);
+        phone.directory = file.directory;
+        phone.time = file.time;
+        phone.downloading = phoneStore_.FileDownloading(full);
         std::wstring detail = file.directory ? L"Folder" : PhoneFileSize(file.size);
         const std::wstring ago = PhoneTimeAgo(file.time, now);
         if (!ago.empty()) detail += L" · " + ago;
@@ -11055,9 +11506,12 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     } else if (view == BrowseView::PhoneCompose) {
       const std::wstring draft = Trim(query_);
       DisplayItem compose = make(PhoneItemKind::Compose);
-      compose.phone.id = L"draft";
-      compose.phone.title = draft.empty() ? PhoneComposePrompt()
-                                          : L"Send \u201c" + SingleLinePreview(draft, 80) + L"\u201d";
+      {
+        auto& phone = compose.MutablePhone();
+        phone.id = L"draft";
+        phone.title = draft.empty() ? PhoneComposePrompt()
+                                    : L"Send \u201c" + SingleLinePreview(draft, 80) + L"\u201d";
+      }
       compose.commandDetail = phoneCompose_.sms
                                   ? L"Text message · Enter sends · Esc cancels"
                                   : L"Reply from your phone · Enter sends · Esc cancels";
@@ -11077,11 +11531,11 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     std::vector<DisplayItem> items;
     for (const auto* id : {L"reject", L"silence"}) {
       DisplayItem item;
-      item.isPhone = true;
-      item.phone.kind = feathercast::app::PhoneItemKind::Call;
-      item.phone.id = id;
-      const bool reject = item.phone.id == L"reject";
-      item.phone.title = reject ? L"Reject call from " + caller : L"Silence ringer";
+      auto& phone = item.MutablePhone();
+      phone.kind = feathercast::app::PhoneItemKind::Call;
+      phone.id = id;
+      const bool reject = phone.id == L"reject";
+      phone.title = reject ? L"Reject call from " + caller : L"Silence ringer";
       item.commandDetail = reject ? Utf8ToWide(call.number) : L"Stop the ringing without rejecting";
       items.push_back(std::move(item));
     }
@@ -11117,11 +11571,11 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       const auto* descriptor = feathercast::commands::Find(kind);
       if (!descriptor) continue;
       DisplayItem item;
-      item.isCommand = true;
-      item.command = kind;
-      item.commandStableId = descriptor->stableId;
-      item.commandName = descriptor->label;
-      item.commandKeywords = descriptor->keywords;
+      auto& cmd = item.MutableCommand();
+      cmd.command = kind;
+      cmd.stableId = descriptor->stableId;
+      cmd.name = descriptor->label;
+      cmd.keywords = descriptor->keywords;
       std::wstring summary;
       if (kind == CommandKind::PhoneNotifications) {
         const auto& notifications = phoneStore_.Notifications();
@@ -11289,7 +11743,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
 
   void RequestSearch() {
     if (!visible_) return;
-    if (browseView_ == BrowseView::Timers || (actionMode_ && actionTarget_.timerRequest)) {
+    if (browseView_ == BrowseView::Timers || (actionMode_ && actionTarget_.HasTimer())) {
       if (!timerDisplayArmed_) {
         SetTimer(hwnd_, TIMER_CLOCK_DISPLAY, 1000, nullptr);
         timerDisplayArmed_ = true;
@@ -11320,6 +11774,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     }
     if (!req.compactClear && !req.empty && !req.actionMode &&
         req.scope == feathercast::search_scope::Scope::All) {
+      EnsureExtensionsInitialized();
       extensions_.RequestQuery(req.query, req.generation);
     }
     if (!req.compactClear && !req.actionMode &&
@@ -11351,6 +11806,69 @@ class FeatherCastApp : public feathercast::accessibility::Model {
   // change), so this stays cheap per keystroke. Only query/mode-specific fields
   // are gathered here. This is the only place settings_/apps_/windows_ are read
   // for a search, keeping ComputeResults pure.
+  static bool LooksLikeCurrencyQuery(std::wstring_view query) {
+    bool hasDigit = false;
+    bool hasConnector = false;
+    bool hasThreeLetterToken = false;
+    for (const wchar_t ch : query) {
+      if (ch >= L'0' && ch <= L'9') hasDigit = true;
+      if (ch == L'=' || ch == L'>') hasConnector = true;
+    }
+    if (!hasDigit) return false;
+    for (const wchar_t ch : query) {
+      switch (ch) {
+        case L'$': case L'\u20AC': case L'\u00A3': case L'\u00A5':
+        case L'\u20B9': case L'\u20A9': case L'\u20BD': case L'\u20BA':
+        case L'\u20B4': case L'\u20AA': case L'\u20AB': case L'\u20B1':
+        case L'\u0E3F': case L'\u20A6':
+          return true;
+        default:
+          break;
+      }
+    }
+    static constexpr std::wstring_view kCommonCurrencies[] = {
+        L"usd", L"eur", L"gbp", L"jpy", L"chf", L"cad", L"aud", L"cny",
+        L"inr", L"sek", L"nok", L"dkk", L"pln", L"czk", L"huf", L"brl",
+        L"mxn", L"krw", L"rub", L"zar", L"nzd", L"sgd", L"hkd", L"try",
+        L"thb", L"aed", L"sar", L"ils", L"twd", L"myr", L"idr", L"php",
+        L"vnd", L"ron", L"bgn", L"isk", L"clp", L"cop", L"pen", L"ars"};
+    std::size_t i = 0;
+    while (i < query.size()) {
+      const auto isAsciiAlpha = [](wchar_t c) {
+        return (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z');
+      };
+      if (!isAsciiAlpha(query[i])) {
+        ++i;
+        continue;
+      }
+      const std::size_t start = i;
+      bool allUpper = true;
+      while (i < query.size() && isAsciiAlpha(query[i])) {
+        if (query[i] >= L'a' && query[i] <= L'z') allUpper = false;
+        ++i;
+      }
+      const std::size_t len = i - start;
+      wchar_t lowerBuf[4]{};
+      if (len <= 4) {
+        for (std::size_t k = 0; k < len; ++k) {
+          wchar_t c = query[start + k];
+          lowerBuf[k] = (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c + 32) : c;
+        }
+        const std::wstring_view tok(lowerBuf, len);
+        if (tok == L"to" || tok == L"in" || tok == L"into" || tok == L"as") {
+          hasConnector = true;
+        } else if (len == 3) {
+          hasThreeLetterToken = true;
+          if (allUpper) return true;
+          for (const auto code : kCommonCurrencies) {
+            if (tok == code) return true;
+          }
+        }
+      }
+    }
+    return hasConnector && hasThreeLetterToken;
+  }
+
   QueryRequest GatherRequest() {
     QueryRequest req;
     req.generation = searchPresentation_.NextRequest();
@@ -11414,6 +11932,10 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     req.searchEngines = settings_.searchEngines;
     req.webSearchFallback = settings_.webSearchFallbackEnabled;
     req.webSearchFallbackEngine = settings_.webSearchFallbackEngine;
+    if (!empty && !req.actionMode && req.browseView == BrowseView::None &&
+        LooksLikeCurrencyQuery(req.query)) {
+      StartCurrencyFetch();
+    }
     {
       std::lock_guard lock(dataMutex_);
       req.currencyRates = currencyRates_.perUsd;
@@ -11447,15 +11969,14 @@ class FeatherCastApp : public feathercast::accessibility::Model {
   }
 
   // Builds the query-independent search corpus once per data/settings version.
-  // Expensive (deep-copies every app/window/file and derives a SearchItem each),
-  // so it runs only when the data revision changes, not on every keystroke.
+  // Stores every DisplayItem once in `pool` and indexes buckets by uint32_t.
   std::shared_ptr<const SearchSnapshot> BuildSnapshot(
       const Settings& snapshotSettings) {
     auto snap = std::make_shared<SearchSnapshot>();
 
     std::vector<AppEntry> apps;
     std::vector<WindowEntry> windows;
-    std::vector<AppEntry> files;
+    std::shared_ptr<const std::vector<AppEntry>> files;
     std::vector<feathercast::snippets::Snippet> snippets;
     std::vector<ClipboardEntry> clipboard;
     {
@@ -11467,151 +11988,202 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       clipboard = clipboardHistory_;
     }
 
-    std::vector<DisplayItem> appItems;
+    const auto folders = EnsureSystemFolders();
+    auto commandItems = BuiltInCommands(snapshotSettings);
+    const std::size_t fileCount =
+        (snapshotSettings.fileIndexEnabled && files) ? files->size() : 0;
+    snap->pool.reserve(
+        (snapshotSettings.showOpenWindows ? windows.size() : 0) +
+        snippets.size() +
+        (snapshotSettings.clipboardHistoryEnabled ? clipboard.size() : 0) +
+        apps.size() + snapshotSettings.quicklinks.size() +
+        snapshotSettings.scripts.size() + snapshotSettings.workspaces.size() +
+        folders.size() + commandItems.size() + fileCount);
+
+    if (snapshotSettings.showOpenWindows) {
+      snap->windowItems.reserve(windows.size());
+      for (const auto& window : windows) {
+        snap->windowItems.push_back(snap->AddToPool(WindowDisplay(window)));
+      }
+    }
+
+    snap->snippetItems.reserve(snippets.size());
+    for (const auto& snippet : snippets) {
+      snap->snippetItems.push_back(snap->AddToPool(SnippetDisplay(snippet)));
+    }
+
+    if (snapshotSettings.clipboardHistoryEnabled) {
+      snap->clipboardItems.reserve(clipboard.size());
+      snap->clipboardSearchItems.reserve(clipboard.size());
+      for (const auto& entry : clipboard) {
+        const auto idx = snap->AddToPool(ClipboardDisplay(entry));
+        snap->clipboardItems.push_back(idx);
+        snap->clipboardSearchItems.push_back(
+            ToSearchItem(snap->pool[idx], snapshotSettings));
+      }
+    }
+
+    auto addAppToPool = [&](const AppEntry& app) {
+      const auto idx = snap->AddToPool(AppDisplay(app));
+      snap->appItems.push_back(idx);
+      const auto& storedApp = snap->pool[idx].App();
+      if (storedApp.isGame) snap->gameItems.push_back(idx);
+      if (!storedApp.isGame &&
+          (storedApp.systemEssential || storedApp.source == L"alias" ||
+           storedApp.source == L"quicklink")) {
+        snap->system.push_back(idx);
+      }
+      if (storedApp.source == L"system-folder") {
+        snap->systemFolders.push_back(idx);
+      }
+    };
+    snap->appItems.reserve(apps.size() + snapshotSettings.quicklinks.size() +
+                           snapshotSettings.scripts.size() +
+                           snapshotSettings.workspaces.size() + folders.size());
     for (const auto& app : apps) {
       if (ContainsAnyAppKey(snapshotSettings.hiddenApps, app)) continue;
       if (!snapshotSettings.showStoreApps && IsStoreLikeSource(app.source)) continue;
-      appItems.push_back(AppDisplay(app));
+      addAppToPool(app);
     }
     for (const auto& link : snapshotSettings.quicklinks) {
       if (link.keyword.empty() || link.target.empty()) continue;
-      appItems.push_back(AppDisplay(QuicklinkApp(link)));
+      addAppToPool(QuicklinkApp(link));
     }
     for (const auto& [items, source] :
          std::array<std::pair<const std::vector<Quicklink>*, const wchar_t*>, 2>{{
-             {&snapshotSettings.scripts, L"script"}, {&snapshotSettings.workspaces, L"workspace"}}}) {
+             {&snapshotSettings.scripts, L"script"},
+             {&snapshotSettings.workspaces, L"workspace"}}}) {
       for (const auto& entry : *items) {
         if (entry.keyword.empty() || entry.target.empty()) continue;
         auto app = QuicklinkApp(entry);
         app.id = std::wstring(source) + L":" + entry.keyword;
         app.source = source;
         app.adminSupported = false;
-        appItems.push_back(AppDisplay(app));
+        addAppToPool(app);
       }
     }
-    for (const auto& folder : systemFolders_) {
+    for (const auto& folder : folders) {
       if (ContainsAnyAppKey(snapshotSettings.hiddenApps, folder)) continue;
-      appItems.push_back(AppDisplay(folder));
-    }
-    snap->appItems = appItems;
-    for (const auto& snippet : snippets) {
-      snap->snippetItems.push_back(SnippetDisplay(snippet));
-    }
-    if (snapshotSettings.clipboardHistoryEnabled) {
-      for (const auto& entry : clipboard) {
-        snap->clipboardItems.push_back(ClipboardDisplay(entry));
-      }
-    }
-    for (const auto& item : snap->clipboardItems) {
-      snap->clipboardSearchItems.push_back(ToSearchItem(item, snapshotSettings));
+      addAppToPool(folder);
     }
 
-    for (const auto& item : appItems) {
-      if (item.app.isGame) snap->gameItems.push_back(item);
-    }
     std::sort(snap->gameItems.begin(), snap->gameItems.end(),
-              [](const DisplayItem& left, const DisplayItem& right) {
-                return Lower(left.app.name) < Lower(right.app.name);
+              [&](std::uint32_t left, std::uint32_t right) {
+                return Lower(snap->pool[left].App().name) <
+                       Lower(snap->pool[right].App().name);
               });
-    for (const auto& item : snap->gameItems) {
-      snap->gameSearchItems.push_back(ToSearchItem(item, snapshotSettings));
+    snap->gameSearchItems.reserve(snap->gameItems.size());
+    for (const auto idx : snap->gameItems) {
+      snap->gameSearchItems.push_back(
+          ToSearchItem(snap->pool[idx], snapshotSettings));
     }
 
-    std::vector<DisplayItem> windowItems;
-    if (snapshotSettings.showOpenWindows) {
-      for (const auto& window : windows) windowItems.push_back(WindowDisplay(window));
+    snap->commandItems.reserve(commandItems.size());
+    for (auto& cmd : commandItems) {
+      snap->commandItems.push_back(snap->AddToPool(std::move(cmd)));
     }
-    auto commandItems = BuiltInCommands(snapshotSettings);
 
-    // Empty-state buckets.
+    // Empty-state buckets (index-only; zero DisplayItem copies).
     {
-      std::map<std::wstring, DisplayItem> byId;
-      std::map<std::wstring, DisplayItem> byInvocationKey;
+      std::unordered_map<std::wstring, std::uint32_t> byId;
+      std::unordered_map<std::wstring, std::uint32_t> byInvocationKey;
+      byId.reserve(snap->appItems.size() * 2);
+      byInvocationKey.reserve(snap->appItems.size() +
+                              snap->snippetItems.size() +
+                              snap->commandItems.size());
 
-      for (const auto& item : appItems) {
-        for (const auto& key : AppKeys(item.app)) byId[key] = item;
+      for (const auto idx : snap->appItems) {
+        const auto& item = snap->pool[idx];
+        for (const auto& key : AppKeys(item.App())) byId[key] = idx;
         const auto invKey = item.InvocationKey();
-        if (!invKey.empty()) byInvocationKey[invKey] = item;
+        if (!invKey.empty()) byInvocationKey[invKey] = idx;
       }
-      for (const auto& item : snap->snippetItems) {
-        const auto invKey = item.InvocationKey();
-        if (!invKey.empty()) byInvocationKey[invKey] = item;
+      for (const auto idx : snap->snippetItems) {
+        const auto invKey = snap->pool[idx].InvocationKey();
+        if (!invKey.empty()) byInvocationKey[invKey] = idx;
       }
-      for (const auto& item : commandItems) {
-        const auto invKey = item.InvocationKey();
-        if (!invKey.empty()) byInvocationKey[invKey] = item;
+      for (const auto idx : snap->commandItems) {
+        const auto invKey = snap->pool[idx].InvocationKey();
+        if (!invKey.empty()) byInvocationKey[invKey] = idx;
       }
 
-      std::set<std::wstring> seenFavorites;
+      std::unordered_set<std::wstring> seenFavorites;
       for (const auto& key : snapshotSettings.pinnedItems) {
         if (key.empty() || seenFavorites.contains(key)) continue;
-        auto it = byInvocationKey.find(key);
-        if (it != byInvocationKey.end()) {
+        if (const auto it = byInvocationKey.find(key);
+            it != byInvocationKey.end()) {
           snap->pinned.push_back(it->second);
           seenFavorites.insert(key);
         }
       }
-      for (const auto& item : appItems) {
-        if (ContainsAnyAppKey(snapshotSettings.pinnedApps, item.app)) {
+      for (const auto idx : snap->appItems) {
+        const auto& item = snap->pool[idx];
+        if (ContainsAnyAppKey(snapshotSettings.pinnedApps, item.App())) {
           const auto invKey = item.InvocationKey();
           if (!invKey.empty() && !seenFavorites.contains(invKey)) {
-            snap->pinned.push_back(item);
+            snap->pinned.push_back(idx);
             seenFavorites.insert(invKey);
           }
         }
       }
 
-      std::set<std::wstring> seenRecents;
+      std::unordered_set<std::wstring> seenRecents;
       for (const auto& key : snapshotSettings.recentItems) {
-        if (key.empty() || seenFavorites.contains(key) || seenRecents.contains(key)) continue;
-        auto it = byInvocationKey.find(key);
+        if (key.empty() || seenFavorites.contains(key) ||
+            seenRecents.contains(key)) {
+          continue;
+        }
+        const auto it = byInvocationKey.find(key);
         // Also hides power commands recorded by earlier versions.
         if (it != byInvocationKey.end() &&
-            !feathercast::commands::RequiresConfirmation(it->second)) {
+            !feathercast::commands::RequiresConfirmation(snap->pool[it->second])) {
           snap->recent.push_back(it->second);
           seenRecents.insert(key);
         }
       }
       for (const auto& id : snapshotSettings.recentApps) {
-        if (byId.contains(id)) {
-          const auto& item = byId[id];
-          const auto invKey = item.InvocationKey();
+        if (const auto it = byId.find(id); it != byId.end()) {
+          const auto invKey = snap->pool[it->second].InvocationKey();
           if (!seenFavorites.contains(invKey) && !seenRecents.contains(invKey)) {
-            snap->recent.push_back(item);
+            snap->recent.push_back(it->second);
             seenRecents.insert(invKey);
           }
         }
       }
+    }
 
-      for (const auto& item : appItems) {
-        if (!item.app.isGame &&
-            (item.app.systemEssential || item.app.source == L"alias" ||
-             item.app.source == L"quicklink")) {
-          snap->system.push_back(item);
-        }
-        if (item.app.source == L"system-folder") snap->systemFolders.push_back(item);
+    if (snapshotSettings.fileIndexEnabled && files) {
+      for (const auto& file : *files) {
+        snap->pool.push_back(AppDisplay(file));
       }
     }
-    snap->windowItems = windowItems;    // also folded into the pool below
-    snap->commandItems = commandItems;  // also folded into the pool below
 
-    // Non-empty general search pool (parallel to searchItems). Files & folders
-    // are only searched when there is a query, so they live solely in the pool.
-    std::vector<DisplayItem> pool = std::move(windowItems);
-    pool.insert(pool.end(), snap->snippetItems.begin(), snap->snippetItems.end());
-    pool.insert(pool.end(), snap->clipboardItems.begin(), snap->clipboardItems.end());
-    pool.insert(pool.end(), appItems.begin(), appItems.end());
-    pool.insert(pool.end(), commandItems.begin(), commandItems.end());
-    if (snapshotSettings.fileIndexEnabled) {
-      for (const auto& file : files) pool.push_back(AppDisplay(file));
-    }
     std::vector<feathercast::core::PreparedSearchItem> searchItems;
-    searchItems.reserve(pool.size());
-    for (const auto& item : pool) {
-      searchItems.push_back(feathercast::core::PrepareSearchItem(ToSearchItem(item, snapshotSettings)));
+    searchItems.reserve(snap->pool.size());
+    for (const auto& item : snap->pool) {
+      auto prepared = feathercast::core::PrepareSearchItem(
+          ToSearchItem(item, snapshotSettings));
+      // Strip SearchItem strings that are already indexed in `prepared.fields`
+      // or stored in `snap->pool`. Keep `id`/`path` for recentIds lookup, and
+      // keep `name`/`keywords`/`aliases` only for commands and Windows settings
+      // where search_pipeline applies MatchesFeatureQueryItem.
+      std::wstring{}.swap(prepared.item.kind);
+      std::wstring{}.swap(prepared.item.source);
+      std::wstring{}.swap(prepared.item.processName);
+      std::wstring{}.swap(prepared.item.targetPath);
+      std::wstring{}.swap(prepared.item.launchTarget);
+      std::wstring{}.swap(prepared.item.exe);
+      const bool needsFeatureMeta =
+          item.IsCommand() ||
+          (item.IsApp() && item.App().source == L"windows-settings");
+      if (!needsFeatureMeta) {
+        std::wstring{}.swap(prepared.item.name);
+        std::vector<std::wstring>{}.swap(prepared.item.keywords);
+        std::vector<std::wstring>{}.swap(prepared.item.aliases);
+      }
+      searchItems.push_back(std::move(prepared));
     }
     snap->searchItems = std::move(searchItems);
-    snap->pool = std::move(pool);
     snap->retainedBytes = feathercast::search::SnapshotBytes(*snap);
 
     return snap;
@@ -11836,9 +12408,9 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     if (performanceGovernor_.Policy().allowRichPreview) {
       std::size_t warmedMarkdown = 0;
       for (const auto& item : flatItems_) {
-        if (item.isExtension &&
-            Lower(item.extension.detailType) == L"markdown" &&
-            !item.extension.detailBody.empty() &&
+        if (const auto* ext = item.TryExtensionPayload();
+            ext && Lower(ext->item.detailType) == L"markdown" &&
+            !ext->item.detailBody.empty() &&
             warmedMarkdown < performanceGovernor_.Policy().markdownPrewarmLimit) {
           MarkdownLinesFor(item);
           ++warmedMarkdown;
@@ -11889,7 +12461,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       const bool hasProductivityResult =
           std::any_of(flatItems_.begin(), flatItems_.end(),
                       [](const DisplayItem& item) {
-                        return item.isCalculator || item.isConversion;
+                        return item.IsCalculator() || item.IsConversion();
                       });
       if (hasProductivityResult) {
         resumeProductivityQuery_ = query_;
@@ -11958,15 +12530,15 @@ class FeatherCastApp : public feathercast::accessibility::Model {
   }
 
   void ApplyPerformanceVisualPolicy() {
-    if (hwnd_) {
+    if (visible_ && hwnd_) {
       ApplySurfaceChrome(hwnd_);
       InvalidateRect(hwnd_, nullptr, FALSE);
     }
-    if (settingsHwnd_) {
+    if (settingsHwnd_ && IsWindowVisible(settingsHwnd_)) {
       ApplySurfaceChrome(settingsHwnd_);
       RepaintWindow(settingsHwnd_);
     }
-    if (volumeHwnd_) {
+    if (volumeVisible_ && volumeHwnd_) {
       ApplySurfaceChrome(volumeHwnd_);
       RepaintWindow(volumeHwnd_);
     }
@@ -11982,101 +12554,102 @@ class FeatherCastApp : public feathercast::accessibility::Model {
   feathercast::core::SearchItem ToSearchItem(const DisplayItem& item,
                                              const Settings& searchSettings) const {
     feathercast::core::SearchItem out;
-    if (item.timerRequest || !item.settingId.empty()) {
+    if (item.HasTimer() || item.HasSetting()) {
       out.id = item.Key();
-      out.name = item.commandName;
-      out.keywords = item.commandKeywords;
-    } else if (item.isCalculator) {
+      out.name = item.CommandName();
+      out.keywords = item.CommandKeywords();
+    } else if (item.IsCalculator()) {
       out.id = item.Key();
       out.kind = L"calculator";
       out.source = L"calculator";
-      out.name = item.calculationResult;
-      out.keywords = item.commandKeywords;
+      out.name = item.CalculationResult();
+      out.keywords = item.CommandKeywords();
       out.systemEssential = true;
-    } else if (item.isExtension) {
+    } else if (const auto* ext = item.TryExtensionPayload()) {
       out.id = item.Key();
       out.kind = L"extension";
       out.source = L"extension";
-      out.name = item.extension.title;
-      out.keywords = item.extension.keywords;
-      out.keywords.push_back(item.extension.pluginName);
-      out.targetPath = item.extension.iconPath;
+      out.name = ext->item.title;
+      out.keywords = ext->item.keywords;
+      out.keywords.push_back(ext->item.pluginName);
+      out.targetPath = ext->item.iconPath;
       out.systemEssential = true;
-    } else if (item.isSnippet) {
+    } else if (const auto* snip = item.TrySnippetPayload()) {
       out.id = item.Key();
       out.kind = L"snippet";
       out.source = L"snippet";
-      out.name = item.snippet.name;
-      out.keywords = item.commandKeywords;
-      if (!item.snippet.keyword.empty()) {
-        out.aliases.push_back(item.snippet.keyword);
+      out.name = snip->snippet.name;
+      out.keywords = snip->keywords;
+      if (!snip->snippet.keyword.empty()) {
+        out.aliases.push_back(snip->snippet.keyword);
       }
       out.systemEssential = true;
-    } else if (item.isClipboard) {
+    } else if (const auto* clip = item.TryClipboardPayload()) {
       out.id = item.Key();
       out.kind = L"clipboard";
       out.source = L"clipboard";
-      out.name = item.clipboard.preview;
-      out.keywords = item.commandKeywords;
-      out.lastUsed = item.clipboard.capturedAt;
-      out.pinned = item.clipboard.pinned;
-    } else if (item.isRunCommand) {
+      out.name = clip->entry.preview;
+      out.keywords = clip->keywords;
+      out.lastUsed = clip->entry.capturedAt;
+      out.pinned = clip->entry.pinned;
+    } else if (const auto* run = item.TryRunCommandPayload()) {
       out.id = item.Key();
       out.kind = L"run";
       out.source = L"run";
-      out.name = item.runCommand.label;
-      out.keywords = item.commandKeywords;
+      out.name = run->command.label;
+      out.keywords = run->keywords;
       out.systemEssential = true;
-    } else if (item.isSymbol) {
+    } else if (const auto* sym = item.TrySymbolPayload()) {
       out.id = item.Key();
       out.kind = L"symbol";
       out.source = L"symbol";
-      out.name = item.symbol.label;
-      out.keywords = item.commandKeywords;
+      out.name = sym->symbol.label;
+      out.keywords = sym->keywords;
       out.systemEssential = true;
-    } else if (item.utility) {
+    } else if (const auto* utility = item.TryUtility()) {
       out.id = item.Key();
       out.kind = L"utility";
       out.source = L"utility";
-      out.name = item.utility->title;
-      out.keywords = item.utility->keywords;
-      out.keywords.push_back(item.utility->value);
+      out.name = utility->title;
+      out.keywords = utility->keywords;
+      out.keywords.push_back(utility->value);
       out.systemEssential = true;
-    } else if (item.isCommand) {
+    } else if (item.IsCommand()) {
       out = feathercast::commands::BuildSearchItem(item, searchSettings.commandAliases);
-    } else if (item.isAction) {
+    } else if (const auto* act = item.TryAction()) {
       out.id = item.Key();
       out.kind = L"action";
       out.source = L"action";
-      out.name = item.commandName;
-      out.keywords = item.commandKeywords;
+      out.name = act->name;
+      out.keywords = act->keywords;
       out.keywords.push_back(item.commandDetail);
       out.systemEssential = true;
-    } else if (item.isWindow) {
-      out.id = L"win:" + std::to_wstring(reinterpret_cast<uintptr_t>(item.window.hwnd));
+    } else if (const auto* win = item.TryWindow()) {
+      out.id = L"win:" + std::to_wstring(reinterpret_cast<uintptr_t>(win->hwnd));
       out.kind = L"window";
-      out.name = item.window.name;
-      out.processName = item.window.processName;
-      out.exe = item.window.exe;
+      out.name = win->name;
+      out.processName = win->processName;
+      out.exe = win->exe;
     } else {
-      out.id = item.app.id;
-      out.path = item.app.path;
+      const auto& app = item.App();
+      out.id = app.id;
+      out.path = app.path;
       out.kind = L"app";
-      out.source = item.app.source;
-      out.name = item.app.name;
-      out.targetPath = item.app.targetPath;
-      out.launchTarget = item.app.launchTarget;
-      out.keywords = item.app.keywords;
-      out.systemEssential = item.app.systemEssential;
-      out.pinned = ContainsAnyAppKey(searchSettings.pinnedApps, item.app);
-      if (item.app.source == L"quicklink" || item.app.source == L"script" || item.app.source == L"workspace") {
-        const auto prefix = item.app.source + L":";
-        const std::wstring keyword = item.app.id.rfind(prefix, 0) == 0
-            ? item.app.id.substr(prefix.size())
-            : (!item.app.keywords.empty() ? item.app.keywords.front() : L"");
+      out.source = app.source;
+      out.name = app.name;
+      out.targetPath = app.targetPath;
+      out.launchTarget = app.launchTarget;
+      out.keywords = app.keywords;
+      out.systemEssential = app.systemEssential;
+      out.pinned = ContainsAnyAppKey(searchSettings.pinnedApps, app);
+      if (app.source == L"quicklink" || app.source == L"script" || app.source == L"workspace") {
+        const auto prefix = app.source + L":";
+        const std::wstring keyword = app.id.rfind(prefix, 0) == 0
+            ? app.id.substr(prefix.size())
+            : (!app.keywords.empty() ? app.keywords.front() : L"");
         if (!keyword.empty()) out.aliases.push_back(keyword);
       }
-      for (const auto& key : AppKeys(item.app)) {
+      for (const auto& key : AppKeys(app)) {
         if (auto alias = searchSettings.appAliases.find(key); alias != searchSettings.appAliases.end()) {
           out.keywords.push_back(alias->second);
           out.aliases.push_back(alias->second);
@@ -12125,23 +12698,44 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     return mi;
   }
 
+  bool IsAnyWindowForeground() const {
+    const HWND phoneScreenHwnd = phoneScreenWindow_.Hwnd();
+    const bool phoneScreenVisible =
+        phoneScreenHwnd && IsWindowVisible(phoneScreenHwnd);
+    return transitioningToAnotherWindow_ || visible_ || overlayRevealPending_ ||
+           volumeVisible_ || libraryManagerOpen_ || phoneWindow_.Visible() ||
+           phoneScreenVisible ||
+           (settingsHwnd_ && IsWindowVisible(settingsHwnd_)) ||
+           (captureSelectorHwnd_ && IsWindowVisible(captureSelectorHwnd_)) ||
+           ScreenshotEditorActive() ||
+           captureUiState_.phase != feathercast::ui::CapturePhase::Idle;
+  }
+
   void UpdateBackgroundState() {
-    const bool isForeground =
-        visible_ || overlayRevealPending_ || volumeVisible_ ||
-        (settingsHwnd_ && IsWindowVisible(settingsHwnd_)) ||
-        (captureSelectorHwnd_ && IsWindowVisible(captureSelectorHwnd_)) ||
-        ScreenshotEditorActive() ||
-        captureUiState_.phase != feathercast::ui::CapturePhase::Idle;
+    const bool isForeground = IsAnyWindowForeground();
     performanceGovernor_.SetInteractive(isForeground);
     extensions_.SetInteractive(isForeground);
     fileIndexService_.SetInteractive(isForeground);
     if (isForeground) {
+      if (hwnd_) {
+        KillTimer(hwnd_, TIMER_DEEP_IDLE);
+        KillTimer(hwnd_, TIMER_STARTUP_IDLE_TRIM);
+      }
+      deepIdleActive_ = false;
       EnterInteractiveScheduling();
+      if (systemPreferencesDirty_) {
+        RefreshSystemPreferences();
+      }
       if (!backgroundInteractive_) {
-        StartCurrencyFetch();
-        StartAutomaticUpdateCheck();
+        EnsureExtensionsInitialized();
+        RegisterShellChangeNotifications();
+        if (firstInteractiveShowSeen_ &&
+            GetTickCount64() - processStartTick_ >= 5ULL * 60ULL * 1000ULL) {
+          StartAutomaticUpdateCheck();
+        }
+        firstInteractiveShowSeen_ = true;
         if (appDiscoveryRefreshPending_) {
-          // Catches up on shell changes or a failed scan from while idle.
+          // Catches up on shell changes or a deferred/failed scan from while idle.
           appDiscoveryRefreshPending_ = false;
           KillTimer(hwnd_, TIMER_APP_DISCOVERY_REFRESH);
           StartAppDiscovery();
@@ -12161,6 +12755,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       KillTimer(hwnd_, TIMER_FILE_SNAPSHOT);
       snapshotCoordinator_.Invalidate();
       extensions_.CancelQuery();
+      feathercast::search_pipeline::ClearIdleCaches();
       snapshotScheduledRevision_ = 0;
       if (snapshot_ && snapshot_->retainedBytes > 16u * 1024u * 1024u) {
         snapshot_.reset();
@@ -12174,8 +12769,8 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       iconPresentationDeferred_ = false;
       {
         std::lock_guard lock(dataMutex_);
-        if (!fileIndex_.empty()) {
-          std::vector<AppEntry>{}.swap(fileIndex_);
+        if (fileIndex_ && !fileIndex_->empty()) {
+          fileIndex_.reset();
           ++dataRevision_;
           snapshot_.reset();
           snapshotRevision_ = 0;
@@ -12183,21 +12778,90 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       }
       fileIndexLoaded_ = false;
 
-      // Keep the last rendered result model as a warm reopen snapshot. It is
-      // reused only when ShowOverlay verifies the query, view and data
-      // revision, so stale results can never be presented for a new search.
+      // Keep the last rendered result model as a warm reopen snapshot during
+      // short idle (0-45s). It is reused only when ShowOverlay verifies the
+      // query, view and data revision, so stale results can never be presented.
       searchPresentation_.Invalidate();
       searchCoordinator_.Invalidate(searchPresentation_.Requested());
       fileSearchService_.Invalidate(searchPresentation_.Requested());
       fileSearchService_.UpdateFilesAsync({}, fileIndexProjectionGeneration_);
       hits_.clear();
 
-      // Background work remains unobtrusive without forcing page faults,
-      // re-decoding icons, or restarting plugin hosts on every reopen.
+      // Short idle keeps D3D11/D2D/DComp and up to 48 icons warm for <2ms
+      // reopen; TIMER_DEEP_IDLE performs full GPU/cache/EcoQoS teardown after 45s.
       EnterBackgroundScheduling();
       TrimIdleGraphicsResources();
-
+      if (hwnd_ && !deepIdleActive_) {
+        SetTimer(hwnd_, TIMER_DEEP_IDLE, DEEP_IDLE_DELAY_MS, nullptr);
+      }
     }
+  }
+
+  void EnterDeepIdle() {
+    if (hwnd_) KillTimer(hwnd_, TIMER_DEEP_IDLE);
+    if (IsAnyWindowForeground()) {
+      const HWND phoneScreenHwnd = phoneScreenWindow_.Hwnd();
+      const bool phoneOpen =
+          phoneWindow_.Visible() ||
+          (phoneScreenHwnd && IsWindowVisible(phoneScreenHwnd));
+      if (phoneOpen && hwnd_) {
+        SetTimer(hwnd_, TIMER_DEEP_IDLE, DEEP_IDLE_DELAY_MS, nullptr);
+      }
+      return;
+    }
+    if (backgroundInteractive_) {
+      backgroundInteractive_ = false;
+      performanceGovernor_.SetInteractive(false);
+      extensions_.SetInteractive(false);
+      fileIndexService_.SetInteractive(false);
+    }
+    if (shellChangeNotifyId_ != 0) {
+      UnregisterShellChangeNotifications();
+      appDiscoveryRefreshPending_ = true;
+    }
+    if (hwnd_) ReleaseGlassSurface(overlaySurface_, hwnd_);
+    DiscardGlassDevice();
+    ResetTextFormats();
+    textLayoutCache_.Clear();
+    dwriteFactory_.Reset();
+    snapshot_.reset();
+    snapshotRevision_ = 0;
+    snapshotScheduledRevision_ = 0;
+    std::vector<Section>{}.swap(sections_);
+    std::vector<DisplayItem>{}.swap(flatItems_);
+    hits_ = {};
+    decltype(resultRowMotion_){}.swap(resultRowMotion_);
+    decltype(resultHeaderMotion_){}.swap(resultHeaderMotion_);
+    decltype(resultRenderCache_){}.swap(resultRenderCache_);
+    decltype(markdownCache_){}.swap(markdownCache_);
+    decltype(iconBitmaps_){}.swap(iconBitmaps_);
+    iconLru_.clear();
+    decltype(pendingDecodedIcons_){}.swap(pendingDecodedIcons_);
+    pendingDecodedIconOrder_.clear();
+    pendingDecodedIconBytes_ = 0;
+    decltype(visibleIconKeys_){}.swap(visibleIconKeys_);
+    hasRenderedResults_ = false;
+    {
+      std::lock_guard lock(dataMutex_);
+      std::vector<WindowEntry>{}.swap(windows_);
+      fileIndex_.reset();
+    }
+    {
+      std::lock_guard lock(phoneImageMutex_);
+      decltype(phoneImageBytes_){}.swap(phoneImageBytes_);
+    }
+    StopIconThreads();
+    extensions_.ReapIdle();
+    phoneStore_.TrimIdleMedia();
+    feathercast::commands::FreeCommandCatalogMemory();
+    feathercast::capabilities::FreeCapabilityMemory();
+    feathercast::settings_catalog::FreeSettingsCatalogMemory();
+    feathercast::search_pipeline::ClearIdleCaches();
+    feathercast::emoji::FreeEmojiMemory();
+    feathercast::symbols::FreeSymbolsMemory();
+    EnterDeepIdleScheduling();
+    feathercast::performance::TrimIdleMemory(true);
+    deepIdleActive_ = true;
   }
 
   void TrimIdleGraphicsResources() {
@@ -12244,7 +12908,9 @@ class FeatherCastApp : public feathercast::accessibility::Model {
 
     PROCESS_POWER_THROTTLING_STATE powerThrottling{};
     powerThrottling.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-    powerThrottling.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    powerThrottling.ControlMask =
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED |
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
     powerThrottling.StateMask = 0;
     SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling,
                           &powerThrottling, sizeof(powerThrottling));
@@ -12258,13 +12924,32 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     SetProcessInformation(GetCurrentProcess(), ProcessMemoryPriority,
                           &memPriority, sizeof(memPriority));
 
-    // Let Windows infer background QoS from the hidden window and reduced
-    // priority. Explicit EcoQoS can keep the first interactive frame on a
-    // power-efficient core long enough for a reveal to miss its cadence.
+    // Short idle leaves EcoQoS off so rapid reopens within 45s stay on P-cores;
+    // deep idle enables EcoQoS and timer-resolution throttling via EnterDeepIdle.
     PROCESS_POWER_THROTTLING_STATE powerThrottling{};
     powerThrottling.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
     powerThrottling.ControlMask = 0;
     powerThrottling.StateMask = 0;
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling,
+                          &powerThrottling, sizeof(powerThrottling));
+  }
+
+  void EnterDeepIdleScheduling() {
+    SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+
+    MEMORY_PRIORITY_INFORMATION memPriority{};
+    memPriority.MemoryPriority = MEMORY_PRIORITY_VERY_LOW;
+    SetProcessInformation(GetCurrentProcess(), ProcessMemoryPriority,
+                          &memPriority, sizeof(memPriority));
+
+    PROCESS_POWER_THROTTLING_STATE powerThrottling{};
+    powerThrottling.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    powerThrottling.ControlMask =
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED |
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+    powerThrottling.StateMask =
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED |
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
     SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling,
                           &powerThrottling, sizeof(powerThrottling));
   }
@@ -12802,7 +13487,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
   }
 
   void FlushPendingVolumeWrite() {
-    KillTimer(volumeHwnd_, TIMER_VOLUME_WRITE);
+    if (volumeHwnd_) KillTimer(volumeHwnd_, TIMER_VOLUME_WRITE);
     if (!volumePendingPercent_) return;
     const int pending = *volumePendingPercent_;
     volumePendingPercent_.reset();
@@ -12916,6 +13601,8 @@ class FeatherCastApp : public feathercast::accessibility::Model {
   }
 
   void ShowVolumeControl() {
+    EnterInteractiveScheduling();
+    if (systemPreferencesDirty_) RefreshSystemPreferences();
     feathercast::audio::SetDefaultOutputEndpointCacheEnabled(true);
     const auto current = feathercast::audio::ReadDefaultOutputState();
     if (!current) {
@@ -12924,12 +13611,20 @@ class FeatherCastApp : public feathercast::accessibility::Model {
                        L"Could not read the default output volume.");
       return;
     }
+    if (!EnsureVolumeWindow()) {
+      feathercast::audio::SetDefaultOutputEndpointCacheEnabled(false);
+      return;
+    }
 
     HMONITOR monitor = overlayMonitor_;
     if (!monitor) monitor = ResolveOverlayMonitor(GetForegroundWindow());
     volumeRestoreWindow_ =
         overlayRestoreCandidate_ ? overlayRestoreCandidate_->hwnd : nullptr;
-    HideOverlay(OverlayCloseReason::Transition);
+    {
+      transitioningToAnotherWindow_ = true;
+      ScopeExit clearTransition([this] { transitioningToAnotherWindow_ = false; });
+      HideOverlay(OverlayCloseReason::Transition);
+    }
     EnterInteractiveScheduling();
 
     volumePercent_ = current->percent;
@@ -12985,10 +13680,12 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     volumeDragging_ = false;
     FlushPendingVolumeWrite();
     feathercast::audio::SetDefaultOutputEndpointCacheEnabled(false);
-    KillTimer(volumeHwnd_, TIMER_VOLUME_REFRESH);
-    if (GetCapture() == volumeHwnd_) ReleaseCapture();
-    ShowWindow(volumeHwnd_, SW_HIDE);
-    ReleaseGlassSurface(volumeSurface_, volumeHwnd_);
+    if (volumeHwnd_) {
+      KillTimer(volumeHwnd_, TIMER_VOLUME_REFRESH);
+      if (GetCapture() == volumeHwnd_) ReleaseCapture();
+      ShowWindow(volumeHwnd_, SW_HIDE);
+      ReleaseGlassSurface(volumeSurface_, volumeHwnd_);
+    }
     volumeMonitor_ = nullptr;
     volumeStatus_.clear();
     volumeDeviceName_.clear();
@@ -13097,9 +13794,16 @@ class FeatherCastApp : public feathercast::accessibility::Model {
   }
 
   void OpenSettings() {
+    EnterInteractiveScheduling();
+    if (systemPreferencesDirty_) RefreshSystemPreferences();
+    if (!EnsureSettingsWindow()) return;
     CancelPointerPress();
-    if (volumeVisible_) HideVolumeControl(false);
-    HideOverlay(OverlayCloseReason::Transition);
+    {
+      transitioningToAnotherWindow_ = true;
+      ScopeExit clearTransition([this] { transitioningToAnotherWindow_ = false; });
+      if (volumeVisible_) HideVolumeControl(false);
+      HideOverlay(OverlayCloseReason::Transition);
+    }
     // A successful save is transient feedback for the settings session that
     // caused it. Do not carry it into a later session, where it would imply
     // that the user had already changed something after opening Settings.
@@ -13124,9 +13828,23 @@ class FeatherCastApp : public feathercast::accessibility::Model {
 
   #include "library_controller.inl"
 
-  void ShowSettingsWindow() {
-    if (!settingsHwnd_) return;
+  void OpenLibraryManagerForeground(feathercast::library::ItemKind initialKind,
+                                    std::wstring initialAppId = {}) {
     EnterInteractiveScheduling();
+    if (systemPreferencesDirty_) RefreshSystemPreferences();
+    {
+      transitioningToAnotherWindow_ = true;
+      ScopeExit clearTransition([this] { transitioningToAnotherWindow_ = false; });
+      if (visible_) HideOverlay(OverlayCloseReason::Action);
+      OpenLibraryManager(initialKind, std::move(initialAppId));
+    }
+    UpdateBackgroundState();
+  }
+
+  void ShowSettingsWindow() {
+    EnterInteractiveScheduling();
+    if (systemPreferencesDirty_) RefreshSystemPreferences();
+    if (!EnsureSettingsWindow()) return;
     settingsClosing_ = false;
     POINT cursor{};
     GetCursorPos(&cursor);
@@ -13173,6 +13891,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     SetActiveWindow(settingsHwnd_);
     SetFocus(settingsHwnd_);
     UpdateBackgroundState();
+    StartAutomaticUpdateCheck();
     RestartAnimationClock();
   }
 
@@ -13219,11 +13938,11 @@ class FeatherCastApp : public feathercast::accessibility::Model {
   }
 
   void EnterActionMode(const DisplayItem& target) {
-    if (!target.settingId.empty() ||
-        (target.isAction && target.action != ActionKind::ArrangeWindow &&
-         target.action != ActionKind::ManageHiddenApps) ||
-        target.isExtension ||
-        target.isRunCommand || target.isWebSearch || target.isCapability) {
+    if (target.IsSectionExpander() || target.HasSetting() ||
+        (target.IsAction() && target.ActionKindValue() != ActionKind::ArrangeWindow &&
+         target.ActionKindValue() != ActionKind::ManageHiddenApps) ||
+        target.IsExtension() ||
+        target.IsRunCommand() || target.IsWebSearch() || target.IsCapability()) {
       return;
     }
     const std::wstring selectedKey =
@@ -13566,47 +14285,48 @@ class FeatherCastApp : public feathercast::accessibility::Model {
 
   void ActivatePhoneItem(const DisplayItem& item) {
     using feathercast::app::PhoneItemKind;
-    switch (item.phone.kind) {
+    const auto& phone = item.Phone();
+    switch (phone.kind) {
       case PhoneItemKind::Notification:
-        CopyPhoneTextToPc(PhoneNotificationText(item.phone));
+        CopyPhoneTextToPc(PhoneNotificationText(phone));
         return;
       case PhoneItemKind::Clip:
-        lastPhoneClipboardText_ = item.phone.text;
-        PasteTextToLastActiveWindow(item.phone.text);
+        lastPhoneClipboardText_ = phone.text;
+        PasteTextToLastActiveWindow(phone.text);
         return;
       case PhoneItemKind::Photo:
-        RequestPhonePhoto(item.phone.id, true);
+        RequestPhonePhoto(phone.id, true);
         return;
       case PhoneItemKind::Media:
-        RunPhoneMediaControl(item.phone.id);
+        RunPhoneMediaControl(phone.id);
         return;
       case PhoneItemKind::SmsThread:
-        OpenSmsThread(WideToUtf8(item.phone.id), WideToUtf8(item.phone.appName),
-                      item.phone.title == item.phone.appName ? std::wstring{} : item.phone.title);
+        OpenSmsThread(WideToUtf8(phone.id), WideToUtf8(phone.appName),
+                      phone.title == phone.appName ? std::wstring{} : phone.title);
         return;
       case PhoneItemKind::SmsMessage:
-        CopyPhoneTextToPc(item.phone.text);
+        CopyPhoneTextToPc(phone.text);
         return;
       case PhoneItemKind::Compose:
-        if (item.phone.id.starts_with(L"new:")) {
+        if (phone.id.starts_with(L"new:")) {
           if (!PhoneFeatureReady("sms", L"Text messages")) return;
           phoneCompose_ = {};
           phoneCompose_.sms = true;
-          phoneCompose_.address = WideToUtf8(item.phone.text);
+          phoneCompose_.address = WideToUtf8(phone.text);
           EnterBrowseView(BrowseView::PhoneCompose);
         } else {
           SendPhoneDraft();
         }
         return;
       case PhoneItemKind::File:
-        if (item.phone.directory) {
-          OpenPhoneFolder(WideToUtf8(item.phone.id));
+        if (phone.directory) {
+          OpenPhoneFolder(WideToUtf8(phone.id));
         } else {
-          RequestPhoneFile(item.phone.id, true);
+          RequestPhoneFile(phone.id, true);
         }
         return;
       case PhoneItemKind::Call:
-        RunPhoneCallControl(item.phone.id);
+        RunPhoneCallControl(phone.id);
         return;
     }
   }
@@ -13621,7 +14341,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     const bool hasProductivityResult =
         std::any_of(flatItems_.begin(), flatItems_.end(),
                     [](const DisplayItem& item) {
-                      return item.isCalculator || item.isConversion;
+                      return item.IsCalculator() || item.IsConversion();
                     });
     // Closing can race the search worker. Re-evaluate the small pure
     // calculator/converter inputs so a valid expression is still resumable
@@ -13946,7 +14666,25 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       InvalidateScreenshotPreviewCache();
       UpdateScreenshotTextEditWindow();
     }
+    // DiscardGlassDevice tore down every surface; invalidate every visible
+    // FeatherCast window so no other open surface stays blank after a DPI move.
     InvalidateRect(hwnd, nullptr, FALSE);
+    if (visible_ && hwnd_ && hwnd != hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+    if (settingsHwnd_ && hwnd != settingsHwnd_ && IsWindowVisible(settingsHwnd_)) {
+      RepaintWindow(settingsHwnd_);
+    }
+    if (volumeVisible_ && volumeHwnd_ && hwnd != volumeHwnd_) {
+      RepaintWindow(volumeHwnd_);
+    }
+    if (captureSelectorHwnd_ && hwnd != captureSelectorHwnd_ &&
+        IsWindowVisible(captureSelectorHwnd_)) {
+      InvalidateScreenshotPreviewCache();
+      RepaintWindow(captureSelectorHwnd_);
+    }
+    if (recordingControlHwnd_ && hwnd != recordingControlHwnd_ &&
+        IsWindowVisible(recordingControlHwnd_)) {
+      RepaintWindow(recordingControlHwnd_);
+    }
   }
 
   void PositionWindow() {
@@ -14520,11 +15258,11 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       return false;
     }
     const auto& item = flatItems_[static_cast<std::size_t>(selected_)];
-    if (item.isWindow || item.isCommand || item.isAction ||
-        item.app.source != L"file" || item.app.path.empty()) {
+    const auto* app = item.TryApp();
+    if (!app || app->source != L"file" || app->path.empty()) {
       return false;
     }
-    if (path) *path = item.app.path;
+    if (path) *path = app->path;
     return true;
   }
 
@@ -15121,6 +15859,10 @@ class FeatherCastApp : public feathercast::accessibility::Model {
         ResizeGlassSurface(overlaySurface_, hwnd_, clientWidth, clientHeight);
       }
     }
+    if (!overlaySurface_.dc) {
+      EndPaint(hwnd_, &ps);
+      return;
+    }
     {
       ID2D1DeviceContext* dc = overlaySurface_.dc.Get();
       SetActiveTarget(dc);
@@ -15196,6 +15938,10 @@ class FeatherCastApp : public feathercast::accessibility::Model {
         ResizeGlassSurface(settingsSurface_, settingsHwnd_, settingsWidth, settingsHeight);
       }
     }
+    if (!settingsSurface_.dc) {
+      EndPaint(settingsHwnd_, &ps);
+      return;
+    }
     {
       ID2D1DeviceContext* dc = settingsSurface_.dc.Get();
       SetActiveTarget(dc);
@@ -15253,6 +15999,10 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       if (volumeSwapDesc.Width != volumeWidth || volumeSwapDesc.Height != volumeHeight) {
         ResizeGlassSurface(volumeSurface_, volumeHwnd_, volumeWidth, volumeHeight);
       }
+    }
+    if (!volumeSurface_.dc) {
+      EndPaint(volumeHwnd_, &paint);
+      return;
     }
     {
       ID2D1DeviceContext* dc = volumeSurface_.dc.Get();
@@ -15508,13 +16258,31 @@ class FeatherCastApp : public feathercast::accessibility::Model {
   void DrawCrispBitmap(ID2D1Bitmap* bitmap, RectF rect, float opacity = 1.0f,
                        const D2D1_RECT_F* source = nullptr) {
     if (!bitmap || !activeRT_) return;
+    const float scale = DeviceScale();
     const RectF snapped =
-        feathercast::visual::SnapSizedRectToPixels(rect, DeviceScale());
+        feathercast::visual::SnapSizedRectToPixels(rect, scale);
     const D2D1_RECT_F destination = ToD2D(snapped);
     if (activeDC_) {
-      activeDC_->DrawBitmap(bitmap, &destination, opacity,
-                            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-                            source, nullptr);
+      const D2D1_SIZE_U pixelSize = bitmap->GetPixelSize();
+      float bmpDpiX = 96.0f;
+      float bmpDpiY = 96.0f;
+      bitmap->GetDpi(&bmpDpiX, &bmpDpiY);
+      const float srcWidthPx =
+          source ? std::abs(source->right - source->left) * (bmpDpiX / 96.0f)
+                 : static_cast<float>(pixelSize.width);
+      const float srcHeightPx =
+          source ? std::abs(source->bottom - source->top) * (bmpDpiY / 96.0f)
+                 : static_cast<float>(pixelSize.height);
+      const float dstWidthPx = (destination.right - destination.left) * scale;
+      const float dstHeightPx = (destination.bottom - destination.top) * scale;
+      const bool oneToOne =
+          std::abs(srcWidthPx - dstWidthPx) < 0.5f &&
+          std::abs(srcHeightPx - dstHeightPx) < 0.5f;
+      activeDC_->DrawBitmap(
+          bitmap, &destination, opacity,
+          oneToOne ? D2D1_INTERPOLATION_MODE_LINEAR
+                   : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+          source, nullptr);
       return;
     }
     activeRT_->DrawBitmap(bitmap, destination, opacity,
@@ -16491,7 +17259,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
         D2D1::RectF(fieldLeft - 3.0f, launcherLayout.query.top,
                     launcherLayout.query.right, launcherLayout.query.bottom),
         D2D1_ANTIALIAS_MODE_ALIASED);
-    if (!imeComposition_.empty()) {
+    if (searchFocused && !imeComposition_.empty()) {
       const std::wstring beforeComposition = query_.substr(0, caret_);
       const float compositionLeft = queryX(beforeComposition);
       const float compositionRight = queryX(beforeComposition + imeComposition_);
@@ -17024,8 +17792,9 @@ class FeatherCastApp : public feathercast::accessibility::Model {
   const DisplayItem* SelectedMarkdownDetailItem() const {
     if (selected_ < 0 || selected_ >= static_cast<int>(flatItems_.size())) return nullptr;
     const auto& item = flatItems_[static_cast<size_t>(selected_)];
-    if (!item.isExtension || item.extension.detailBody.empty()) return nullptr;
-    return Lower(item.extension.detailType) == L"markdown" ? &item : nullptr;
+    const auto* ext = item.TryExtensionPayload();
+    if (!ext || ext->item.detailBody.empty()) return nullptr;
+    return Lower(ext->item.detailType) == L"markdown" ? &item : nullptr;
   }
 
   float MarkdownDetailWidth(float width) const {
@@ -17057,7 +17826,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     constexpr std::size_t kMarkdownLineCap = 512;
     std::vector<MarkdownRenderLine> parsed;
     std::wistringstream lines(
-        item.extension.detailBody.substr(0, kMarkdownInputCap));
+        item.Extension().detailBody.substr(0, kMarkdownInputCap));
     std::wstring line;
     bool codeBlock = false;
     while (std::getline(lines, line)) {
@@ -17111,7 +17880,8 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     const float left = rect.left + 12.0f;
     const float right = rect.right - 12.0f;
     float y = rect.top + 12.0f;
-    const std::wstring title = item.extension.detailTitle.empty() ? item.Name() : item.extension.detailTitle;
+    const auto& ext = item.Extension();
+    const std::wstring title = ext.detailTitle.empty() ? item.Name() : ext.detailTitle;
     DrawTextBlock(title, {left, y, right, y + 24.0f}, titleFormat_.Get(), D2DColor(theme_.textPrimary));
     y += 30.0f;
 
@@ -17217,7 +17987,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
         feathercast::layout::TextMetrics(settings_.textSizePercent).scale;
     const D2D1_COLOR_F veil = D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.55f);
     const D2D1_COLOR_F white = D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f);
-    if (item.phone.downloading) {
+    if (item.Phone().downloading) {
       FillRound(rect, kTileRadius, veil);
       const float mid = (rect.top + rect.bottom) * 0.5f;
       DrawTextBlock(L"Downloading...",
@@ -17254,7 +18024,8 @@ class FeatherCastApp : public feathercast::accessibility::Model {
   }
 
   void DrawResultRow(const DisplayItem& item, RectF rowRect, int rowIndex) {
-    if (item.isPhone && item.phone.kind == feathercast::app::PhoneItemKind::Photo &&
+    if (const auto* phone = item.TryPhone();
+        phone && phone->kind == feathercast::app::PhoneItemKind::Photo &&
         PhotoGridActive()) {
       DrawPhotoTile(item, rowRect, rowIndex);
       return;
@@ -17283,7 +18054,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     const float subtitleTop = titleBottom + 1.0f;
     const float contentRight = rowRect.right - kRowContentInset;
 
-    if (item.isSymbol) {
+    if (const auto* sym = item.TrySymbolPayload()) {
       // Draw the symbol/emoji itself, large, in the left tile - the only place it
       // appears now (name and subtitle no longer repeat it). Drawing the whole
       // value string (not a single UTF-16 unit) keeps surrogate-pair emoji intact.
@@ -17291,7 +18062,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       const float bx = rowRect.left + 10;
       const float by = rowRect.top + (resultRowHeight_ - box) / 2.0f;
       FillRound({bx, by, bx + box, by + box}, 8, D2DColor(theme_.iconTile));
-      DrawTextBlock(item.symbol.value, {bx, by, bx + box, by + box},
+      DrawTextBlock(sym->symbol.value, {bx, by, bx + box, by + box},
                     emojiFormat_.Get(), primaryText);
       // Unified text start at +52px (was +56 for emoji path) to eliminate jitter.
       DrawTextBlock(renderData.name,
@@ -17314,9 +18085,9 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     const float iconX = rowRect.left + 12;
     const float iconY = rowRect.top + (resultRowHeight_ - 24.0f) * 0.5f;
     auto bitmap = IconBitmap(renderData.iconKey);
-    if (item.utility && item.utility->swatch) {
+    if (const auto* utility = item.TryUtility(); utility && utility->swatch) {
       // Color converter rows show the parsed color itself as the icon tile.
-      const std::uint32_t rgba = *item.utility->swatch;
+      const std::uint32_t rgba = *utility->swatch;
       FillRound({iconX, iconY, iconX + 24, iconY + 24}, 6,
                 D2D1::ColorF(static_cast<float>((rgba >> 24) & 0xFF) / 255.0f,
                              static_cast<float>((rgba >> 16) & 0xFF) / 255.0f,
@@ -17333,7 +18104,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
                      D2DColor(ActiveAccent()));
     }
 
-    if (item.isCalculator || item.isConversion) {
+    if (const auto* calc = item.TryCalculation()) {
       constexpr float kTextGap = 16.0f;
       const float contentLeft = rowRect.left + 52.0f;
       const float contentWidth = std::max(0.0f, contentRight - contentLeft);
@@ -17348,10 +18119,10 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       // can overlap the result.
       // Tabular figures keep digits in place as the answer updates per
       // keystroke.
-      DrawTextBlock(item.calculationExpression,
+      DrawTextBlock(calc->expression,
                     {contentLeft, titleTop, expressionRight, titleBottom},
                     rowFormat_.Get(), primaryText, true);
-      DrawTextBlock(item.calculationResult,
+      DrawTextBlock(calc->result,
                     {resultLeft, titleTop, contentRight, titleBottom},
                     calculationResultFormat_.Get(),
                     primaryText, true);
@@ -17370,8 +18141,8 @@ class FeatherCastApp : public feathercast::accessibility::Model {
         showHint ? LayoutShortcutHints(hint, 200.0f * textScale).width : 0.0f;
     // Values that count or measure (timers, utilities) keep fixed-width
     // digits so they do not jitter while they update.
-    const bool tabular = item.timerRequest.has_value() ||
-                         item.utility.has_value() ||
+    const bool tabular = item.HasTimer() ||
+                         item.HasUtility() ||
                          browseView_ == BrowseView::Timers;
     // Narrow the title gradually so a long name's ellipsis slides with the
     // pill rather than truncating all at once.
@@ -17395,130 +18166,143 @@ class FeatherCastApp : public feathercast::accessibility::Model {
   }
 
   std::wstring SourceLabel(const DisplayItem& item) const {
-    if (item.isSectionExpander) {
-      return std::to_wstring(item.hiddenResultCount) +
-             (item.hiddenResultCount == 1 ? L" more result" : L" more results");
+    if (const auto* exp = item.TrySectionExpander()) {
+      return std::to_wstring(exp->hiddenResultCount) +
+             (exp->hiddenResultCount == 1 ? L" more result" : L" more results");
     }
-    if (item.timerRequest || !item.settingId.empty()) {
+    if (item.HasTimer() || item.HasSetting()) {
       return L"Open · " + item.commandDetail;
     }
-    if (item.isCapability) {
+    if (const auto* cap = item.TryCapability()) {
       std::wstring verb = L"Open";
-      switch (item.capability.action.kind) {
+      switch (cap->action.kind) {
         case CapabilityActionKind::SeedQuery: verb = L"Try"; break;
         case CapabilityActionKind::OpenBrowse: verb = L"Browse"; break;
         case CapabilityActionKind::OpenSettings: verb = L"Open"; break;
         case CapabilityActionKind::RunCommand: verb = L"Run"; break;
       }
-      return verb + L" · " + item.capability.summary +
-             (item.capability.example.empty()
-                  ? L""
-                  : L" Example: " + item.capability.example);
+      return verb + L" · " + cap->summary +
+             (cap->example.empty() ? L"" : L" Example: " + cap->example);
     }
-    if (item.isPhone) {
+    if (const auto* phone = item.TryPhone()) {
       using feathercast::app::PhoneItemKind;
       const wchar_t* verb = L"Open";
-      switch (item.phone.kind) {
+      switch (phone->kind) {
         case PhoneItemKind::Notification:
         case PhoneItemKind::SmsMessage: verb = L"Copy"; break;
         case PhoneItemKind::Clip: verb = L"Paste"; break;
         case PhoneItemKind::Media:
         case PhoneItemKind::Call: verb = L"Run"; break;
         case PhoneItemKind::Compose: verb = L"Send"; break;
-        case PhoneItemKind::File: verb = item.phone.directory ? L"Open" : L"Download"; break;
+        case PhoneItemKind::File: verb = phone->directory ? L"Open" : L"Download"; break;
         default: break;
       }
       return item.commandDetail.empty() ? std::wstring(verb)
                                         : verb + std::wstring(L" · ") + item.commandDetail;
     }
-    if (item.isCalculator || item.isConversion) return L"Copy · " + item.commandDetail;
-    if (item.isWebSearch) return L"Open · " + item.commandDetail;
-    if (item.isExtension) return L"Run · " + item.commandDetail;
-    if (item.isSnippet) return L"Paste · Snippet · " + item.snippet.keyword;
-    if (item.isClipboard) {
-      return item.clipboard.pinned ? L"Paste · Favorite clipboard"
-                                   : L"Paste · Clipboard history";
+    if (item.IsCalculator() || item.IsConversion()) return L"Copy · " + item.commandDetail;
+    if (item.IsWebSearch()) return L"Open · " + item.commandDetail;
+    if (item.IsExtension()) return L"Run · " + item.commandDetail;
+    if (const auto* snip = item.TrySnippetPayload()) {
+      return L"Paste · Snippet · " + snip->snippet.keyword;
     }
-    if (item.isRunCommand) return L"Run · " + item.commandDetail;
-    if (item.isSymbol) return L"Paste · Symbol";
-    if (item.utility && !item.utility->detail.empty()) {
-      return item.utility->value.empty() ? item.utility->detail
-                                         : L"Copy · " + item.utility->detail;
+    if (const auto* clip = item.TryClipboardPayload()) {
+      return clip->entry.pinned ? L"Paste · Favorite clipboard"
+                                : L"Paste · Clipboard history";
     }
-    if (item.utility) return L"Copy · Local utility · " + item.utility->value;
-    if (item.isCommand) return L"Run · " + item.commandDetail;
-    if (item.isAction) return L"Apply · " + item.commandDetail;
-    if (item.isWindow) return item.window.processName.empty()
-                                ? L"Switch · Open window"
-                                : L"Switch · Open window · " + item.window.processName;
-    if (item.app.isGame) {
-      return item.app.gameProvider.empty()
-                 ? L"Open · Installed game"
-                 : L"Open · " + item.app.gameProvider + L" game";
-    }
-    if (item.app.source == L"shortcut") return L"Open · Desktop app";
-    if (item.app.source == L"quicklink") return L"Open · Quicklink";
-    if (item.app.source == L"script") return L"Run · PowerShell script";
-    if (item.app.source == L"workspace") return L"Open · Workspace";
-    if (item.app.source == L"file") {
-      if (item.app.fileContentMatch) {
-        return item.app.path.empty() ? L"Find · Content match"
-                                     : L"Find · Content match · " + item.app.path;
+    if (item.IsRunCommand()) return L"Run · " + item.commandDetail;
+    if (item.IsSymbol()) return L"Paste · Symbol";
+    if (const auto* utility = item.TryUtility()) {
+      if (!utility->detail.empty()) {
+        return utility->value.empty() ? utility->detail
+                                      : L"Copy · " + utility->detail;
       }
-      return item.app.path.empty() ? L"Open · File or folder"
-                                   : L"Open · " + item.app.path;
+      return L"Copy · Local utility · " + utility->value;
     }
-    if (item.app.source == L"system-folder") {
-      return item.app.path.empty() ? L"Open · System folder"
-                                   : L"Open · " + item.app.path;
+    if (item.IsCommand()) return L"Run · " + item.commandDetail;
+    if (item.IsAction()) return L"Apply · " + item.commandDetail;
+    if (const auto* win = item.TryWindow()) {
+      return win->processName.empty()
+                 ? L"Switch · Open window"
+                 : L"Switch · Open window · " + win->processName;
     }
-    if (item.app.source == L"windows-settings") {
-      return feathercast::system_settings::IsAdvanced(item.app)
+    const auto& app = item.App();
+    if (app.isGame) {
+      return app.gameProvider.empty()
+                 ? L"Open · Installed game"
+                 : L"Open · " + app.gameProvider + L" game";
+    }
+    if (app.source == L"shortcut") return L"Open · Desktop app";
+    if (app.source == L"quicklink") return L"Open · Quicklink";
+    if (app.source == L"script") return L"Run · PowerShell script";
+    if (app.source == L"workspace") return L"Open · Workspace";
+    if (app.source == L"file") {
+      if (app.fileContentMatch) {
+        return app.path.empty() ? L"Find · Content match"
+                                : L"Find · Content match · " + app.path;
+      }
+      return app.path.empty() ? L"Open · File or folder"
+                              : L"Open · " + app.path;
+    }
+    if (app.source == L"system-folder") {
+      return app.path.empty() ? L"Open · System folder"
+                              : L"Open · " + app.path;
+    }
+    if (app.source == L"windows-settings") {
+      return feathercast::system_settings::IsAdvanced(app)
                  ? L"Open · Advanced Windows Settings"
                  : L"Open · Windows Settings";
     }
-    if (item.app.source == L"alias") return L"Open · System app";
-    if (item.app.source == L"appx") return L"Open · Store app";
+    if (app.source == L"alias") return L"Open · System app";
+    if (app.source == L"appx") return L"Open · Store app";
     return L"Open · Start menu app";
   }
 
   std::wstring ActionHint(const DisplayItem& item) const {
-    if (item.isSectionExpander) return L"Enter expand";
-    if (!item.settingId.empty()) return L"Enter settings";
-    if (item.timerRequest) return item.timerRequest->action == feathercast::timers::Action::Invalid ? L"" : L"Enter select";
-    if (item.isCapability) {
-      switch (item.capability.action.kind) {
+    if (item.IsSectionExpander()) return L"Enter expand";
+    if (item.HasSetting()) return L"Enter settings";
+    if (const auto* timer = item.TimerRequest()) {
+      return timer->action == feathercast::timers::Action::Invalid ? L"" : L"Enter select";
+    }
+    if (const auto* cap = item.TryCapability()) {
+      switch (cap->action.kind) {
         case CapabilityActionKind::SeedQuery: return L"Enter try";
         case CapabilityActionKind::OpenBrowse: return L"Enter browse";
         case CapabilityActionKind::OpenSettings: return L"Enter settings";
         case CapabilityActionKind::RunCommand: return L"Enter open";
       }
     }
-    if (item.isPhone) {
+    if (const auto* phone = item.TryPhone()) {
       using feathercast::app::PhoneItemKind;
-      if (item.phone.downloading) return L"Downloading...";
-      switch (item.phone.kind) {
+      if (phone->downloading) return L"Downloading...";
+      switch (phone->kind) {
         case PhoneItemKind::Notification:
         case PhoneItemKind::SmsMessage: return L"Enter copy";
         case PhoneItemKind::Clip: return L"Enter paste";
         case PhoneItemKind::Media:
         case PhoneItemKind::Call: return L"Enter run";
         case PhoneItemKind::Compose:
-          return item.phone.id.starts_with(L"new:") ? L"Enter write" : L"Enter send";
-        case PhoneItemKind::File: return item.phone.directory ? L"Enter open" : L"Enter download";
+          return phone->id.starts_with(L"new:") ? L"Enter write" : L"Enter send";
+        case PhoneItemKind::File: return phone->directory ? L"Enter open" : L"Enter download";
         default: return L"Enter open";
       }
     }
-    if (item.isCalculator || item.isConversion) return L"Enter copy";
-    if (item.isWebSearch) return L"Enter open";
-    if (item.isExtension) return L"Enter run";
-    if (item.isSnippet || item.isClipboard) return L"Enter paste";
-    if (item.isRunCommand) return item.runCommand.kind == feathercast::run_command::Kind::OpenTarget ? L"Enter open" : L"Enter run";
-    if (item.isSymbol) return L"Enter paste";
-    if (item.utility) return item.utility->value.empty() ? L"" : L"Enter copy";
-    if (item.isCommand) return L"Enter run · Tab actions";
-    if (item.isAction) return L"Enter apply";
-    if (item.isWindow) return L"Enter switch";
+    if (item.IsCalculator() || item.IsConversion()) return L"Enter copy";
+    if (item.IsWebSearch()) return L"Enter open";
+    if (item.IsExtension()) return L"Enter run";
+    if (item.IsSnippet() || item.IsClipboard()) return L"Enter paste";
+    if (const auto* run = item.TryRunCommandPayload()) {
+      return run->command.kind == feathercast::run_command::Kind::OpenTarget
+                 ? L"Enter open"
+                 : L"Enter run";
+    }
+    if (item.IsSymbol()) return L"Enter paste";
+    if (const auto* utility = item.TryUtility()) {
+      return utility->value.empty() ? L"" : L"Enter copy";
+    }
+    if (item.IsCommand()) return L"Enter run · Tab actions";
+    if (item.IsAction()) return L"Enter apply";
+    if (item.IsWindow()) return L"Enter switch";
     return L"Enter open · Tab actions";
   }
 
@@ -17545,7 +18329,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       // Only plain launchable apps/files reach the generic "open" hint; those
       // can offer the admin shortcut when their launch route supports it.
       adminCapable = primary == L"Enter open · Tab actions" &&
-                     feathercast::discovery::AdminRouteFor(item.app) !=
+                     feathercast::discovery::AdminRouteFor(item.App()) !=
                          feathercast::discovery::AdminLaunchRoute::Unsupported;
       const std::wstring tabSuffix = L" · Tab actions";
       if (primary.size() >= tabSuffix.size() &&
@@ -17553,8 +18337,8 @@ class FeatherCastApp : public feathercast::accessibility::Model {
                           tabSuffix) == 0) {
         primary.erase(primary.size() - tabSuffix.size());
       }
-      if (item.isCapability &&
-          item.capability.stableId.starts_with(L"scope:")) {
+      if (const auto* cap = item.TryCapability();
+          cap && cap->stableId.starts_with(L"scope:")) {
         tab = L"Tab select";
       }
     }
@@ -17825,7 +18609,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
         break;
       case SettingsCategory::Extensions:
         h += kSettSection + settingsRowHeight_ +
-             static_cast<float>(extensions_.Health().size()) * settingsRowHeight_ +
+             static_cast<float>(extensions_.PluginCount()) * settingsRowHeight_ +
              SettingsActionGroupHeight(contentWidth, 2);
         break;
       case SettingsCategory::Appearance:
@@ -18975,36 +19759,44 @@ class FeatherCastApp : public feathercast::accessibility::Model {
 
       case SettingsCategory::Extensions: {
         y = DrawSettingsSection(y, L"EXTENSIONS", contentLeft, contentRight);
-        const auto health = extensions_.Health();
-        const size_t available = static_cast<size_t>(std::count_if(
-            health.begin(), health.end(),
-            [](const feathercast::extensions::PluginHealth& plugin) {
-              return plugin.available;
-            }));
-        if (health.empty()) {
+        if (extensions_.PluginCount() == 0) {
           DrawSettingRowLabel(
               y, settingsRowHeight_, L"No Extensions Installed",
               L"Put a trusted plugin in the Plugins folder, then reload.",
               contentLeft, contentRight);
-        } else {
-          DrawSettingRowLabel(
-              y, settingsRowHeight_, L"Installed Native Extensions",
-              std::to_wstring(available) + L" of " +
-                  std::to_wstring(health.size()) +
-                  L" available. Only install extensions you trust.",
-              contentLeft, contentRight);
-        }
-        y += settingsRowHeight_;
-        for (const auto& plugin : health) {
-          const std::wstring state =
-              !plugin.available
-                  ? L"Unavailable"
-                  : (plugin.failureStrikes > 0 ? L"Degraded" : L"Available");
-          std::wstring detail = L"Version " + plugin.version + L" - " + state;
-          if (!plugin.lastError.empty()) detail += L" - " + plugin.lastError;
-          DrawSettingRowLabel(y, settingsRowHeight_, plugin.name, detail, contentLeft,
-                              contentRight);
           y += settingsRowHeight_;
+        } else {
+          const auto health = extensions_.Health();
+          const size_t available = static_cast<size_t>(std::count_if(
+              health.begin(), health.end(),
+              [](const feathercast::extensions::PluginHealth& plugin) {
+                return plugin.available;
+              }));
+          if (health.empty()) {
+            DrawSettingRowLabel(
+                y, settingsRowHeight_, L"No Extensions Installed",
+                L"Put a trusted plugin in the Plugins folder, then reload.",
+                contentLeft, contentRight);
+          } else {
+            DrawSettingRowLabel(
+                y, settingsRowHeight_, L"Installed Native Extensions",
+                std::to_wstring(available) + L" of " +
+                    std::to_wstring(health.size()) +
+                    L" available. Only install extensions you trust.",
+                contentLeft, contentRight);
+          }
+          y += settingsRowHeight_;
+          for (const auto& plugin : health) {
+            const std::wstring state =
+                !plugin.available
+                    ? L"Unavailable"
+                    : (plugin.failureStrikes > 0 ? L"Degraded" : L"Available");
+            std::wstring detail = L"Version " + plugin.version + L" - " + state;
+            if (!plugin.lastError.empty()) detail += L" - " + plugin.lastError;
+            DrawSettingRowLabel(y, settingsRowHeight_, plugin.name, detail, contentLeft,
+                                contentRight);
+            y += settingsRowHeight_;
+          }
         }
         y = DrawSettingsActionGroup(
             y, contentLeft, contentRight,
@@ -19306,7 +20098,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     const size_t kVisibleIconPrefetchCap =
         browseView_ == BrowseView::PhonePhotos ? 120 : 24;
     for (const auto& item : flatItems_) {
-      if (item.isSymbol) continue;
+      if (item.IsSymbol()) continue;
       const std::wstring key = item.IconKey();
       if (!key.empty()) visibleIconKeys_.insert(key);
       if (visibleIconKeys_.size() >= kVisibleIconPrefetchCap) break;
@@ -19805,17 +20597,17 @@ class FeatherCastApp : public feathercast::accessibility::Model {
         browseView_ == BrowseView::PhoneNotifications &&
         caret_ >= query_.size() && !SelectionRange() && selected_ >= 0 &&
         selected_ < static_cast<int>(flatItems_.size()) &&
-        flatItems_[static_cast<std::size_t>(selected_)].isPhone) {
+        flatItems_[static_cast<std::size_t>(selected_)].IsPhone()) {
       DismissPhoneNotification(
-          flatItems_[static_cast<std::size_t>(selected_)].phone.id);
+          flatItems_[static_cast<std::size_t>(selected_)].Phone().id);
       return;
     }
     if (control && vk == VK_DELETE && !actionMode_ &&
         caret_ >= query_.size() && !SelectionRange() && selected_ >= 0 &&
         selected_ < static_cast<int>(flatItems_.size()) &&
-        flatItems_[static_cast<std::size_t>(selected_)].isClipboard) {
+        flatItems_[static_cast<std::size_t>(selected_)].IsClipboard()) {
       DeleteClipboardEntry(
-          flatItems_[static_cast<std::size_t>(selected_)].clipboard);
+          flatItems_[static_cast<std::size_t>(selected_)].Clipboard());
       return;
     }
     if (vk == VK_F5 && browseView_ == BrowseView::PhonePhotos) {
@@ -19899,8 +20691,8 @@ class FeatherCastApp : public feathercast::accessibility::Model {
         // Shift+Tab steps back out of the action menu; elsewhere it is a no-op.
         if (actionMode_) ExitActionMode();
       } else if (selected_ >= 0 && selected_ < static_cast<int>(flatItems_.size()) &&
-          flatItems_[static_cast<std::size_t>(selected_)].isCapability &&
-          flatItems_[static_cast<std::size_t>(selected_)].capability.stableId
+          flatItems_[static_cast<std::size_t>(selected_)].IsCapability() &&
+          flatItems_[static_cast<std::size_t>(selected_)].Capability().stableId
               .starts_with(L"scope:")) {
         ActivateResultAt(selected_, false);
       } else {
@@ -20829,7 +21621,8 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       const std::wstring result = readComposition(GCS_RESULTSTR);
       settingsState_.filterImeComposition.clear();
       InsertSettingsFilterText(result);
-    } else if ((flags & GCS_COMPSTR) != 0) {
+    }
+    if ((flags & GCS_COMPSTR) != 0) {
       settingsState_.filterImeComposition = readComposition(GCS_COMPSTR);
     }
 
@@ -21328,10 +22121,20 @@ class FeatherCastApp : public feathercast::accessibility::Model {
         anchor.x, anchor.y, 0, settingsHwnd_, nullptr);
   }
 
+  void EnsureExtensionsInitialized() {
+    if (extensionsInitialized_) return;
+    extensionsInitialized_ = true;
+    extensions_.Initialize(UserDataPath(), ExeDirectory(), hwnd_,
+                           WM_REBUILD_RESULTS);
+    extensions_.SetConcurrencyLimit(
+        performanceGovernor_.Policy().pluginWorkers);
+  }
+
   // Settings and the launcher command share one reload path, so both report
   // progress and failures and never run two reloads at once.
   void StartExtensionReload() {
     if (extensionReloadPending_) return;
+    EnsureExtensionsInitialized();
     extensionReloadPending_ = true;
     SetSettingsStatus(StatusSeverity::Progress, L"Reloading extensions...");
     if (!launchExecutor_.Submit([this](std::stop_token stopToken) {
@@ -21405,7 +22208,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     StopFileIndexService();
     {
       std::lock_guard lock(dataMutex_);
-      fileIndex_.clear();
+      fileIndex_.reset();
       fileIndexLoaded_ = false;
       fileIndexLoadPending_ = false;
       ++fileIndexLoadGeneration_;
@@ -21439,13 +22242,13 @@ class FeatherCastApp : public feathercast::accessibility::Model {
         }
         break;
       case HitType::ManageSnippets:
-        OpenLibraryManager(feathercast::library::ItemKind::Snippet);
+        OpenLibraryManagerForeground(feathercast::library::ItemKind::Snippet);
         break;
       case HitType::ManageQuicklinks:
-        OpenLibraryManager(feathercast::library::ItemKind::Quicklink);
+        OpenLibraryManagerForeground(feathercast::library::ItemKind::Quicklink);
         break;
       case HitType::ManageCommandAliases:
-        OpenLibraryManager(feathercast::library::ItemKind::CommandAlias);
+        OpenLibraryManagerForeground(feathercast::library::ItemKind::CommandAlias);
         break;
       case HitType::RecordShortcut:
         if (recording_ && recordingCaptureShortcut_ < 0) {
@@ -21556,7 +22359,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
         if (settings_.currencyRatesOnline) StartCurrencyFetch();
         break;
       case HitType::ManageCommandShortcuts:
-        OpenLibraryManager(feathercast::library::ItemKind::CommandShortcut);
+        OpenLibraryManagerForeground(feathercast::library::ItemKind::CommandShortcut);
         break;
       case HitType::DismissSettingsStatus:
         ClearSettingsStatus();
@@ -21700,7 +22503,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
           StopFileIndexService();
           {
             std::lock_guard lock(dataMutex_);
-            fileIndex_.clear();
+            fileIndex_.reset();
             fileIndexLoaded_ = false;
             fileIndexLoadPending_ = false;
             ++fileIndexLoadGeneration_;
@@ -22069,7 +22872,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
   void ActivateExtension(const DisplayItem& item) {
     if (extensionActivationPending_) return;
     extensionActivationPending_ = true;
-    const auto extensionItem = item.extension;
+    const auto extensionItem = item.Extension();
     if (!launchExecutor_.Submit([this, extensionItem](std::stop_token stopToken) {
           if (stopToken.stop_requested()) return;
           ExtensionActivationResult result;
@@ -22141,7 +22944,12 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     candidate.dwStyle = CFS_CANDIDATEPOS;
     // Place the candidate list under the caret as the query is drawn,
     // including its horizontal scroll and the text-size header height.
-    const float overlayWidth = static_cast<float>(OverlayWidth());
+    RECT client{};
+    GetClientRect(hwnd_, &client);
+    const float scale = GetWindowScale(hwnd_);
+    const float overlayWidth =
+        client.right > 0 ? static_cast<float>(client.right) / scale
+                         : static_cast<float>(OverlayWidth());
     const auto launcherLayout = feathercast::layout::Launcher(
         overlayWidth, settings_.compactMode && overlayWidth >= 620.0f,
         settings_.textSizePercent);
@@ -22149,10 +22957,9 @@ class FeatherCastApp : public feathercast::accessibility::Model {
         launcherLayout.query.left +
             MeasureCaretOffset(ImeCaretPrefix(), overlayWidth) - queryScrollX_,
         launcherLayout.query.left, launcherLayout.query.right);
-    candidate.ptCurrentPos.x =
-        static_cast<LONG>(caretX * GetWindowScale(hwnd_));
-    candidate.ptCurrentPos.y = static_cast<LONG>(
-        (launcherLayout.query.bottom - 2.0f) * GetWindowScale(hwnd_));
+    candidate.ptCurrentPos.x = static_cast<LONG>(caretX * scale);
+    candidate.ptCurrentPos.y =
+        static_cast<LONG>((launcherLayout.query.bottom - 2.0f) * scale);
     ImmSetCandidateWindow(context, &candidate);
     InvalidateRect(hwnd_, nullptr, FALSE);
   }
@@ -22269,20 +23076,21 @@ class FeatherCastApp : public feathercast::accessibility::Model {
   }
 
   void Activate(DisplayItem item, bool asAdmin) {
-    if (item.isSectionExpander) {
-      expandedSections_.insert(item.sectionTitle);
+    if (const auto* exp = item.TrySectionExpander()) {
+      expandedSections_.insert(exp->sectionTitle);
       expandedSectionsQuery_ = query_;
       feathercast::ui::OverlayController::ResetResultPosition(overlayState_);
       RequestSearch();
       return;
     }
-    if (item.timerRequest) {
+    if (item.HasTimer()) {
       ExecuteTimerItem(item);
       return;
     }
-    if (!item.settingId.empty()) {
+    if (item.HasSetting()) {
+      const auto& settingId = item.SettingId();
       for (const auto& descriptor : feathercast::settings_catalog::Catalog()) {
-        if (descriptor.stableId != item.settingId) continue;
+        if (descriptor.stableId != settingId) continue;
         SelectSettingsCategory(descriptor.category);
         OpenSettings();
         settingsState_.searchTarget = descriptor.hit;
@@ -22298,7 +23106,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       }
       return;
     }
-    if (item.isPhone) {
+    if (item.IsPhone()) {
       ActivatePhoneItem(item);
       return;
     }
@@ -22310,42 +23118,42 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       if (settings_.searchLearningEnabled) PersistSettings();
     }
 
-    if (item.isCapability) {
-      ActivateCapability(item.capability);
+    if (const auto* cap = item.TryCapability()) {
+      ActivateCapability(*cap);
       return;
     }
 
-    if (item.isSnippet) {
-      PasteTextToLastActiveWindow(item.snippet.text);
+    if (const auto* snip = item.TrySnippetPayload()) {
+      PasteTextToLastActiveWindow(snip->snippet.text);
       return;
     }
 
-    if (item.isClipboard) {
-      PasteTextToLastActiveWindow(item.clipboard.text);
+    if (const auto* clip = item.TryClipboardPayload()) {
+      PasteTextToLastActiveWindow(clip->entry.text);
       return;
     }
 
-    if (item.isSymbol) {
-      PasteTextToLastActiveWindow(item.symbol.value);
+    if (const auto* sym = item.TrySymbolPayload()) {
+      PasteTextToLastActiveWindow(sym->symbol.value);
       return;
     }
 
-    if (item.utility) {
+    if (const auto* utility = item.TryUtility()) {
       // Notices such as "Invalid JSON" carry no value and have nothing to copy.
-      if (item.utility->value.empty()) return;
-      FinishCopyAction(CopyTextToClipboard(item.utility->value),
+      if (utility->value.empty()) return;
+      FinishCopyAction(CopyTextToClipboard(utility->value),
                        L"Could not copy the result. Try again.");
       return;
     }
 
-    if (item.isRunCommand) {
+    if (const auto* run = item.TryRunCommandPayload()) {
       // The overlay closes once Windows accepts the launch; a failure stays in
       // the overlay as a status so the user can correct the input.
       if (overlayLaunchPending_) return;
       overlayLaunchPending_ = true;
       const bool opening =
-          item.runCommand.kind == feathercast::run_command::Kind::OpenTarget;
-      if (!launchExecutor_.Submit([this, runCommand = item.runCommand, opening,
+          run->command.kind == feathercast::run_command::Kind::OpenTarget;
+      if (!launchExecutor_.Submit([this, runCommand = run->command, opening,
                                    query = query_](std::stop_token) {
         const bool comReady = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE));
         bool launched = true;
@@ -22376,16 +23184,16 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       return;
     }
 
-    if (item.isCalculator || item.isConversion) {
-      FinishCopyAction(CopyTextToClipboard(item.calculationResult),
+    if (const auto* calc = item.TryCalculation()) {
+      FinishCopyAction(CopyTextToClipboard(calc->result),
                        L"Could not copy the result. Try again.");
       return;
     }
 
-    if (item.isWebSearch) {
+    if (const auto* web = item.TryWebSearch()) {
       if (overlayLaunchPending_) return;
       overlayLaunchPending_ = true;
-      if (!launchExecutor_.Submit([this, url = item.webSearchUrl,
+      if (!launchExecutor_.Submit([this, url = web->url,
                                    query = query_](std::stop_token) {
         const bool comReady = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE));
         const bool launched =
@@ -22402,39 +23210,40 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       return;
     }
 
-    if (item.isExtension) {
+    if (item.IsExtension()) {
       ActivateExtension(item);
       return;
     }
 
-    if (item.isCommand) {
-      ExecuteCommand(item.command);
+    if (const auto* cmd = item.TryCommand()) {
+      ExecuteCommand(cmd->command);
       return;
     }
 
-    if (item.isAction) {
+    if (item.IsAction()) {
       ExecuteAction(item);
       return;
     }
 
-    if (item.isWindow) {
+    if (const auto* win = item.TryWindow()) {
       HideOverlay(OverlayCloseReason::Action);
-      if (!FocusWindow(item.window.hwnd)) {
+      if (!FocusWindow(win->hwnd)) {
         ShowTrayNotification(L"FeatherCast",
                              L"The selected window could not be focused.");
       }
       return;
     }
 
-    if (asAdmin && feathercast::discovery::AdminRouteFor(item.app) ==
+    const auto& app = item.App();
+    if (asAdmin && feathercast::discovery::AdminRouteFor(app) ==
                        feathercast::discovery::AdminLaunchRoute::Unsupported) {
       SetOverlayStatus(StatusSeverity::Error,
                        L"This app cannot be run as administrator.");
       return;
     }
     HideOverlay(OverlayCloseReason::Action);
-    auto appPtr = std::make_shared<AppEntry>(item.app);
-    if (!launchExecutor_.Submit([this, appPtr, asAdmin, id = PrimaryAppId(item.app)](std::stop_token stopToken) {
+    auto appPtr = std::make_shared<AppEntry>(app);
+    if (!launchExecutor_.Submit([this, appPtr, asAdmin, id = PrimaryAppId(app)](std::stop_token stopToken) {
       if (stopToken.stop_requested()) return;
       const bool comReady = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE));
       const bool ok = this->LaunchApp(*appPtr, asAdmin);
@@ -22557,7 +23366,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
         clipboardHistory_.clear();
         clipboardSerial_ = 0;
       } else {
-        fileIndex_.clear();
+        fileIndex_.reset();
       }
     }
     MarkSearchDataChanged();
@@ -22777,8 +23586,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     switch (command) {
       case CommandKind::ManageAutomation:
         actionMode_ = false;
-        if (visible_) HideOverlay(OverlayCloseReason::Action);
-        OpenLibraryManager(feathercast::library::ItemKind::Script);
+        OpenLibraryManagerForeground(feathercast::library::ItemKind::Script);
         return;
       case CommandKind::Timers:
         EnterBrowseView(BrowseView::Timers);
@@ -22952,9 +23760,9 @@ class FeatherCastApp : public feathercast::accessibility::Model {
           return;
         }
         DisplayItem target;
-        target.isAction = true;
-        target.action = ActionKind::ManageHiddenApps;
-        target.commandName = L"Hidden Apps";
+        auto& act = target.MutableAction();
+        act.action = ActionKind::ManageHiddenApps;
+        act.name = L"Hidden Apps";
         EnterActionMode(target);
         return;
       }
@@ -23082,8 +23890,8 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       return false;
     }
     for (const auto& action : ActionsFor(flatItems_[selected_])) {
-      if (action.action == ActionKind::CopyText ||
-          action.action == ActionKind::CopyPath) {
+      const auto kind = action.ActionKindValue();
+      if (kind == ActionKind::CopyText || kind == ActionKind::CopyPath) {
         ExecuteAction(action);
         return true;
       }
@@ -23136,19 +23944,20 @@ class FeatherCastApp : public feathercast::accessibility::Model {
   }
 
   void ExecuteAction(DisplayItem item) {
-    if (item.action == ActionKind::ConfigureCommandShortcut) {
-      if (const auto* target = std::get_if<feathercast::app::AliasTarget>(&item.actionTarget)) {
+    const ActionKind actionKind = item.ActionKindValue();
+    const ActionTarget& actionTarget = item.ActionTargetValue();
+    if (actionKind == ActionKind::ConfigureCommandShortcut) {
+      if (const auto* target = std::get_if<feathercast::app::AliasTarget>(&actionTarget)) {
         actionMode_ = false;
-        if (visible_) HideOverlay(OverlayCloseReason::Action);
-        OpenLibraryManager(feathercast::library::ItemKind::CommandShortcut, target->stableId);
+        OpenLibraryManagerForeground(feathercast::library::ItemKind::CommandShortcut, target->stableId);
       }
       return;
     }
-    if (item.action == ActionKind::ResetRanking) {
+    if (actionKind == ActionKind::ResetRanking) {
       DisplayItem target;
-      if (const auto* app = std::get_if<AppEntry>(&item.actionTarget)) {
-        target.app = *app;
-      } else if (const auto* alias = std::get_if<AliasTarget>(&item.actionTarget)) {
+      if (const auto* app = std::get_if<AppEntry>(&actionTarget)) {
+        target.MutableApp() = *app;
+      } else if (const auto* alias = std::get_if<AliasTarget>(&actionTarget)) {
         std::erase_if(settings_.learnedQueryActions, [&](const auto& choice) {
           return choice.second == alias->invocationKey;
         });
@@ -23162,7 +23971,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       return;
     }
     if (const auto* windowTarget =
-            std::get_if<WindowEntry>(&item.actionTarget)) {
+            std::get_if<WindowEntry>(&actionTarget)) {
       HWND target = windowTarget->hwnd;
       if (!target || !IsWindow(target)) {
         actionMode_ = false;
@@ -23173,7 +23982,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
         return;
       }
 
-      switch (item.action) {
+      switch (actionKind) {
         case ActionKind::ArrangeWindow:
           EnterActionMode(item);
           return;
@@ -23209,7 +24018,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
         case ActionKind::MoveWindowNextDisplay: {
           feathercast::window_layout::Layout layout =
               feathercast::window_layout::Layout::Center;
-          switch (item.action) {
+          switch (actionKind) {
             case ActionKind::MoveWindowLeftHalf:
               layout = feathercast::window_layout::Layout::LeftHalf;
               break;
@@ -23307,48 +24116,48 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     }
 
     if (const auto* textTarget =
-            std::get_if<TextActionPayload>(&item.actionTarget)) {
-      if (item.action == ActionKind::CopyText) {
+            std::get_if<TextActionPayload>(&actionTarget)) {
+      if (actionKind == ActionKind::CopyText) {
         FinishCopyAction(CopyTextToClipboard(textTarget->value),
                          L"Could not copy the text. Try again.");
-      } else if (item.action == ActionKind::PasteText) {
+      } else if (actionKind == ActionKind::PasteText) {
         PasteTextToLastActiveWindow(textTarget->value);
       }
       return;
     }
 
-    if (const auto* clipboard = std::get_if<ClipboardEntry>(&item.actionTarget)) {
-      if (item.action == ActionKind::PinClipboard || item.action == ActionKind::UnpinClipboard) {
+    if (const auto* clipboard = std::get_if<ClipboardEntry>(&actionTarget)) {
+      if (actionKind == ActionKind::PinClipboard || actionKind == ActionKind::UnpinClipboard) {
         const long long id = _wtoi64(clipboard->id.c_str());
         const bool queued = persistence_.PinClipboard(
-            id, item.action == ActionKind::PinClipboard, ClipboardHistoryLimit());
+            id, actionKind == ActionKind::PinClipboard, ClipboardHistoryLimit());
         // Leaving action mode clears the status, so report the failure after it.
         ExitActionMode();
         if (!queued) {
           SetOverlayStatus(StatusSeverity::Error, L"The clipboard favorite could not be saved.");
         }
-      } else if (item.action == ActionKind::DeleteClipboard) {
+      } else if (actionKind == ActionKind::DeleteClipboard) {
         DeleteClipboardEntry(*clipboard);
       }
       return;
     }
 
     if (const auto* phoneTarget =
-            std::get_if<feathercast::app::PhoneItem>(&item.actionTarget)) {
+            std::get_if<feathercast::app::PhoneItem>(&actionTarget)) {
       const auto target = *phoneTarget;
       // Return to the phone view the actions were opened from.
       ExitActionMode();
-      if (item.action == ActionKind::DismissPhoneNotification) {
+      if (actionKind == ActionKind::DismissPhoneNotification) {
         DismissPhoneNotification(target.id);
-      } else if (item.action == ActionKind::OpenPhonePhoto ||
-                 item.action == ActionKind::SavePhonePhoto) {
-        RequestPhonePhoto(target.id, item.action == ActionKind::OpenPhonePhoto);
-      } else if (item.action == ActionKind::OpenPhoneFile ||
-                 item.action == ActionKind::SavePhoneFile) {
-        RequestPhoneFile(target.id, item.action == ActionKind::OpenPhoneFile);
-      } else if (item.action == ActionKind::ReplyToPhoneNotification) {
+      } else if (actionKind == ActionKind::OpenPhonePhoto ||
+                 actionKind == ActionKind::SavePhonePhoto) {
+        RequestPhonePhoto(target.id, actionKind == ActionKind::OpenPhonePhoto);
+      } else if (actionKind == ActionKind::OpenPhoneFile ||
+                 actionKind == ActionKind::SavePhoneFile) {
+        RequestPhoneFile(target.id, actionKind == ActionKind::OpenPhoneFile);
+      } else if (actionKind == ActionKind::ReplyToPhoneNotification) {
         BeginNotificationReply(target);
-      } else if (item.action == ActionKind::PhoneNotificationAction) {
+      } else if (actionKind == ActionKind::PhoneNotificationAction) {
         if (phoneService_.NotificationAction(WideToUtf8(target.id), target.actionIndex)) {
           SetOverlayStatus(StatusSeverity::Success, L"Done on your phone.");
         } else {
@@ -23358,23 +24167,22 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       return;
     }
 
-    if (const auto* aliasTarget = std::get_if<AliasTarget>(&item.actionTarget)) {
-      if (item.action == ActionKind::EditAlias) {
-        HideOverlay(OverlayCloseReason::Action);
+    if (const auto* aliasTarget = std::get_if<AliasTarget>(&actionTarget)) {
+      if (actionKind == ActionKind::EditAlias) {
         if (aliasTarget->invocationKey.rfind(L"command:", 0) == 0) {
-          OpenLibraryManager(feathercast::library::ItemKind::CommandAlias, aliasTarget->stableId);
+          OpenLibraryManagerForeground(feathercast::library::ItemKind::CommandAlias, aliasTarget->stableId);
         } else if (aliasTarget->invocationKey.rfind(L"snippet:", 0) == 0) {
-          OpenLibraryManager(feathercast::library::ItemKind::Snippet, aliasTarget->stableId);
+          OpenLibraryManagerForeground(feathercast::library::ItemKind::Snippet, aliasTarget->stableId);
         } else if (aliasTarget->invocationKey.rfind(L"quicklink:", 0) == 0) {
-          OpenLibraryManager(feathercast::library::ItemKind::Quicklink, aliasTarget->stableId);
+          OpenLibraryManagerForeground(feathercast::library::ItemKind::Quicklink, aliasTarget->stableId);
         } else if (aliasTarget->invocationKey.rfind(L"script:", 0) == 0) {
-          OpenLibraryManager(feathercast::library::ItemKind::Script, aliasTarget->stableId);
+          OpenLibraryManagerForeground(feathercast::library::ItemKind::Script, aliasTarget->stableId);
         } else if (aliasTarget->invocationKey.rfind(L"workspace:", 0) == 0) {
-          OpenLibraryManager(feathercast::library::ItemKind::Workspace, aliasTarget->stableId);
+          OpenLibraryManagerForeground(feathercast::library::ItemKind::Workspace, aliasTarget->stableId);
         }
         return;
       }
-      if (item.action == ActionKind::PinInvocation) {
+      if (actionKind == ActionKind::PinInvocation) {
         auto before = CaptureResultListUndo();
         const auto& key = aliasTarget->invocationKey;
         if (!key.empty() && !ContainsValue(settings_.pinnedItems, key)) {
@@ -23383,7 +24191,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
         FinishResultListAction(std::move(before), L"Pinned.");
         return;
       }
-      if (item.action == ActionKind::UnpinInvocation) {
+      if (actionKind == ActionKind::UnpinInvocation) {
         auto before = CaptureResultListUndo();
         RemoveValue(settings_.pinnedItems, aliasTarget->invocationKey);
         FinishResultListAction(std::move(before), L"Unpinned.");
@@ -23391,11 +24199,11 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       }
     }
 
-    const auto* appTarget = std::get_if<AppEntry>(&item.actionTarget);
+    const auto* appTarget = std::get_if<AppEntry>(&actionTarget);
     if (!appTarget) return;
     const AppEntry& app = *appTarget;
     const std::wstring id = PrimaryAppId(app);
-    switch (item.action) {
+    switch (actionKind) {
       case ActionKind::SendToPhone:
         HideOverlay(OverlayCloseReason::Action);
         SendFilesToPhone({AppPathForActions(app)});
@@ -23408,7 +24216,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
         return;
       case ActionKind::Open:
       case ActionKind::RunAsAdmin: {
-        const bool runAsAdmin = item.action == ActionKind::RunAsAdmin;
+        const bool runAsAdmin = actionKind == ActionKind::RunAsAdmin;
         if (runAsAdmin && feathercast::discovery::AdminRouteFor(app) ==
                               feathercast::discovery::AdminLaunchRoute::Unsupported) {
           SetOverlayStatus(StatusSeverity::Error,
@@ -23442,8 +24250,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
         return;
       }
       case ActionKind::EditAppAlias:
-        HideOverlay(OverlayCloseReason::Action);
-        OpenLibraryManager(feathercast::library::ItemKind::AppAlias, id);
+        OpenLibraryManagerForeground(feathercast::library::ItemKind::AppAlias, id);
         return;
       case ActionKind::Pin: {
         auto before = CaptureResultListUndo();
@@ -23475,8 +24282,8 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       case ActionKind::Unhide: {
         auto before = CaptureResultListUndo();
         for (const auto& key : AppKeys(app)) RemoveValue(settings_.hiddenApps, key);
-        if (actionMode_ && actionTarget_.isAction &&
-            actionTarget_.action == ActionKind::ManageHiddenApps) {
+        if (actionMode_ && actionTarget_.IsAction() &&
+            actionTarget_.ActionKindValue() == ActionKind::ManageHiddenApps) {
           PersistSettings();
           // Stay in the Hidden Apps list until nothing is hidden anymore.
           if (!settings_.hiddenApps.empty()) {
@@ -23687,6 +24494,10 @@ class FeatherCastApp : public feathercast::accessibility::Model {
   }
 
   void UpdatePhoneService() {
+    if (!settings_.phoneLinkEnabled && !phoneLinkWasEnabled_ &&
+        !phoneService_.Running()) {
+      return;
+    }
     if (settings_.phoneLinkEnabled && !phoneService_.Running()) {
       feathercast::phone::ServiceConfig config;
       config.pcName = PhonePcName();
@@ -23722,9 +24533,22 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       pendingPhotoOpens_.clear();
       phonePhotoSaveOnly_.clear();
       phoneFileOpens_.clear();
+      phoneSendNames_.clear();
+      phoneSmsRecipients_.clear();
+      if (!phoneArtKey_.empty()) {
+        DropIconBitmap(phoneArtKey_);
+        phoneArtKey_.clear();
+      }
+      phoneArtSource_.reset();
+      {
+        std::lock_guard lock(phoneImageMutex_);
+        phoneImageBytes_.clear();
+        failedPhoneImages_.clear();
+      }
       lastPhoneClipboardText_.clear();
       phoneError_.clear();
     }
+    phoneLinkWasEnabled_ = settings_.phoneLinkEnabled;
     UpdatePhoneSendToShortcut();
     RefreshPhoneWindowState();
   }
@@ -23772,6 +24596,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     screenCallbacks.input = [this](feathercast::phone::ScreenInput input) {
       return phoneService_.SendScreenInput(std::move(input));
     };
+    screenCallbacks.onClosed = [this] { UpdateBackgroundState(); };
     phoneScreenWindow_.SetCallbacks(std::move(screenCallbacks));
     feathercast::phone_ui::Callbacks callbacks;
     callbacks.setEnabled = [this](bool enabled) { SetPhoneLinkEnabled(enabled); };
@@ -23833,14 +24658,19 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       SetQueryText(L"");
       OpenSmsThread(thread.thread, thread.address, Utf8ToWide(thread.name));
     };
+    callbacks.onClosed = [this] { UpdateBackgroundState(); };
     phoneWindow_.SetCallbacks(std::move(callbacks));
   }
 
   void OpenPhoneWindow() {
+    EnterInteractiveScheduling();
+    if (systemPreferencesDirty_) RefreshSystemPreferences();
     ConfigurePhoneWindow();
     ApplyPhoneWindowTheme();
     RefreshPhoneWindowState();
     phoneWindow_.Show(nullptr);
+    UpdateBackgroundState();
+    if (hwnd_) SetTimer(hwnd_, TIMER_DEEP_IDLE, DEEP_IDLE_DELAY_MS, nullptr);
   }
 
   void ForwardClipboardToPhone(const std::wstring& text) {
@@ -23867,10 +24697,16 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     if (!changes.thumbId.empty()) {
       const std::wstring key = L"phone-thumb:" + Utf8ToWide(changes.thumbId);
       DropIconBitmap(key);
+      std::lock_guard lock(phoneImageMutex_);
+      failedPhoneImages_.erase(key);
     }
     if (changes.media && phoneStore_.MediaArt() != phoneArtSource_) {
       // New cover art gets a new icon key so the old bitmap is not reused.
-      if (!phoneArtKey_.empty()) DropIconBitmap(phoneArtKey_);
+      if (!phoneArtKey_.empty()) {
+        DropIconBitmap(phoneArtKey_);
+        std::lock_guard lock(phoneImageMutex_);
+        failedPhoneImages_.erase(phoneArtKey_);
+      }
       phoneArtSource_ = phoneStore_.MediaArt();
       phoneArtKey_ = phoneArtSource_ ? L"phone-art:" + std::to_wstring(++phoneArtSerial_)
                                      : std::wstring{};
@@ -23894,6 +24730,8 @@ class FeatherCastApp : public feathercast::accessibility::Model {
   }
 
   void OpenPhoneScreen() {
+    EnterInteractiveScheduling();
+    if (systemPreferencesDirty_) RefreshSystemPreferences();
     ConfigurePhoneWindow();
     if (!settings_.phoneLinkEnabled) {
       OpenPhoneWindow();
@@ -23901,6 +24739,8 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     }
     phoneScreenWindow_.SetConnection(phoneStore_.Connected(), phoneStore_.HasFeature("screen"), phoneStore_.DeviceName());
     phoneScreenWindow_.Show();
+    UpdateBackgroundState();
+    if (hwnd_) SetTimer(hwnd_, TIMER_DEEP_IDLE, DEEP_IDLE_DELAY_MS, nullptr);
   }
 
   void OnPhoneEvent(feathercast::phone::Event event) {
@@ -23908,8 +24748,20 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     if (!settings_.phoneLinkEnabled) return;
     ConfigurePhoneWindow();
     phoneWindow_.OnEvent(event);
+    // Capture toast text before moving `event` into PhoneStore (which moves
+    // out `event.notification` and binary media/photo blobs).
+    std::wstring notifToastTitle;
+    std::wstring notifToastBody;
+    if (event.kind == EventKind::NotificationPosted &&
+        settings_.phoneNotificationToasts && event.notification.alert) {
+      const auto& info = event.notification;
+      notifToastTitle =
+          Utf8ToWide(info.appName.empty() ? info.app : info.appName);
+      if (!info.title.empty()) notifToastTitle += L": " + Utf8ToWide(info.title);
+      notifToastBody = Utf8ToWide(info.text);
+    }
     phoneStore_.SetLowBatteryPercent(settings_.phoneLowBatteryPercent);
-    const auto changes = phoneStore_.Apply(event, UnixNowMs());
+    const auto changes = phoneStore_.Apply(std::move(event), UnixNowMs());
     phoneScreenWindow_.SetConnection(phoneStore_.Connected(), phoneStore_.HasFeature("screen"), phoneStore_.DeviceName());
     ApplyPhoneStoreChanges(changes);
     // The launcher's phone views count as looking at the phone data, like the
@@ -24015,16 +24867,15 @@ class FeatherCastApp : public feathercast::accessibility::Model {
         }
         break;
       case EventKind::Disconnected:
+        phoneSendNames_.clear();
+        phoneSmsRecipients_.clear();
         RefreshPhoneWindowState();
         break;
       case EventKind::NotificationPosted:
         // Notifications resent after a reconnect, or updated quietly, were
         // already shown.
         if (settings_.phoneNotificationToasts && !windowActive && changes.alertNotification) {
-          const auto& info = event.notification;
-          std::wstring title = Utf8ToWide(info.appName.empty() ? info.app : info.appName);
-          if (!info.title.empty()) title += L": " + Utf8ToWide(info.title);
-          ShowTrayNotification(title, Utf8ToWide(info.text));
+          ShowTrayNotification(notifToastTitle, notifToastBody);
         }
         break;
       case EventKind::Clipboard:
@@ -24151,11 +25002,13 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       GlobalUnlock(memory);
       // Ownership of the global block transfers to the clipboard on success.
       placed = SetClipboardData(CF_UNICODETEXT, memory) != nullptr;
-      if (placed) freeMemory.Release();
+      if (placed) {
+        freeMemory.Release();
+        // Record before CloseClipboard dispatches WM_CLIPBOARDUPDATE.
+        internalClipboardSequence_.store(GetClipboardSequenceNumber(),
+                                         std::memory_order_release);
+      }
     }
-    // Read after closing so the number matches what the clipboard update
-    // worker sees for this change.
-    if (placed) internalClipboardSequence_.store(GetClipboardSequenceNumber());
     return placed;
   }
 
@@ -24195,8 +25048,9 @@ class FeatherCastApp : public feathercast::accessibility::Model {
         }
         if (effect) GlobalFree(effect);
       }
+      internalClipboardSequence_.store(GetClipboardSequenceNumber(),
+                                       std::memory_order_release);
     }
-    if (placed) internalClipboardSequence_ = GetClipboardSequenceNumber();
     return placed;
   }
 
@@ -24251,7 +25105,10 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     HideOverlay(OverlayCloseReason::Action);
     if (!CopyTextToClipboard(text)) {
       // CopyTextToClipboard empties the clipboard first; put the user's data back.
-      if (previousClipboard) RestoreClipboard(hwnd_, *previousClipboard);
+      if (previousClipboard) {
+        RestoreClipboard(hwnd_, *previousClipboard, &internalClipboardSequence_,
+                         &restoredClipboardSequence_);
+      }
       ShowTrayNotification(L"FeatherCast Paste", L"FeatherCast could not place the text on the clipboard.");
       return;
     }
@@ -24287,11 +25144,15 @@ class FeatherCastApp : public feathercast::accessibility::Model {
 
               if (previousClipboard) {
                 // Putting the user's own data back is not a new copy for the history.
-                if (RestoreClipboard(hwnd_, *previousClipboard)) {
-                  internalClipboardSequence_.store(GetClipboardSequenceNumber());
-                }
+                RestoreClipboard(hwnd_, *previousClipboard,
+                                 &internalClipboardSequence_,
+                                 &restoredClipboardSequence_);
               } else if (OpenClipboard(hwnd_)) {
-                EmptyClipboard();
+                if (EmptyClipboard()) {
+                  const DWORD seq = GetClipboardSequenceNumber();
+                  internalClipboardSequence_.store(seq, std::memory_order_release);
+                  restoredClipboardSequence_.store(seq, std::memory_order_release);
+                }
                 CloseClipboard();
               }
             })) {
@@ -24644,6 +25505,13 @@ class FeatherCastApp : public feathercast::accessibility::Model {
   std::wstring balloonTarget_;
   KeyboardHookThread hookThread_;
   bool hotKeyRegistered_ = false;
+  bool printScreenHotKeyRegistered_ = false;
+  bool deepIdleActive_ = false;
+  bool transitioningToAnotherWindow_ = false;
+  bool systemPreferencesDirty_ = false;
+  bool firstInteractiveShowSeen_ = false;
+  bool phoneLinkWasEnabled_ = false;
+  ULONGLONG processStartTick_ = 0;
   bool clipboardListenerRegistered_ = false;
   bool hadLegacyOperationalData_ = false;
   bool onboardingPending_ = false;
@@ -24741,7 +25609,6 @@ class FeatherCastApp : public feathercast::accessibility::Model {
   bool settingsFocusVisible_ = false;
   ComPtr<IDWriteTextFormat> settingsSectionFormat_;
   ComPtr<IDWriteTextFormat> settingsSectionFormatSource_;
-  ComPtr<IDWriteTypography> settingsTabularTypography_;
   feathercast::motion::ScalarAnimation gearHoverMotion_;
   struct ResultElementMotion {
     feathercast::motion::ScalarAnimation offsetY;
@@ -24843,6 +25710,16 @@ class FeatherCastApp : public feathercast::accessibility::Model {
   // these; the UI thread communicates through hookConfig_ and atomics.
   ShortcutRuntime hookShortcutRuntime_;
   std::array<ShortcutRuntime, 4> hookCaptureRuntimes_;
+  struct HookModifierKeys {
+    bool lctrl = false;
+    bool rctrl = false;
+    bool lalt = false;
+    bool ralt = false;
+    bool lshift = false;
+    bool rshift = false;
+    bool lwin = false;
+    bool rwin = false;
+  } hookModifierKeys_;
   PressedModifiers hookModifiers_;
   bool hookPrintScreenPressed_ = false;
   HookConfig hookAppliedConfig_;
@@ -24866,11 +25743,14 @@ class FeatherCastApp : public feathercast::accessibility::Model {
   std::mutex completedLaunchMutex_;
   std::deque<LaunchCompletion> completedLaunches_;
   std::atomic<bool> appsReady_ = false;
+  std::atomic<bool> deferLiveDiscovery_{false};
+  std::atomic<bool> deferredLiveDiscoveryNeeded_{false};
   std::uint64_t discoveryGeneration_ = 0;
   std::uint64_t fileIndexGeneration_ = 0;
   std::uint64_t fileIndexLoadGeneration_ = 0;
   bool fileIndexServiceStarted_ = false;
   bool fileIndexConfigured_ = false;
+  bool extensionsInitialized_ = false;
   bool appDiscoveryRefreshPending_ = false;
   bool discoveryFailed_ = false;
   bool backgroundInteractive_ = false;
@@ -24890,13 +25770,14 @@ class FeatherCastApp : public feathercast::accessibility::Model {
   feathercast::theme::Theme theme_;
   std::vector<AppEntry> apps_;
   std::vector<WindowEntry> windows_;
-  std::vector<AppEntry> fileIndex_;
+  std::shared_ptr<const std::vector<AppEntry>> fileIndex_;
   std::optional<feathercast::files::IndexStatus> fileIndexStatus_;
   bool previewOpen_ = false;
   float previewScroll_ = 0.0f;
   std::optional<feathercast::preview::Result> previewResult_;
   ComPtr<ID2D1Bitmap> previewBitmap_;
   std::vector<AppEntry> systemFolders_;
+  bool systemFoldersLoaded_ = false;
   std::vector<feathercast::snippets::Snippet> snippets_;
   feathercast::snippets_io::FileFingerprint snippetsFingerprint_;
   bool snippetsWritable_ = true;
@@ -24927,8 +25808,9 @@ class FeatherCastApp : public feathercast::accessibility::Model {
   std::atomic<bool> keepAwake_ = false;
   unsigned long long clipboardSerial_ = 0;
   // Clipboard sequence number after FeatherCast last placed text itself.
-  // Written by the paste worker after restoring the clipboard.
+  // Written before CloseClipboard so WM_CLIPBOARDUPDATE cannot race ahead.
   std::atomic<DWORD> internalClipboardSequence_ = 0;
+  std::atomic<DWORD> restoredClipboardSequence_ = 0;
   CurrencyRates currencyRates_;
   std::wstring localeCurrency_ = DetectLocaleCurrency();
   feathercast::extensions::ExtensionManager extensions_;

@@ -89,6 +89,22 @@ void TestCache(IDWriteFactory* factory) {
   assert(measured.Get() != trimmed.Get());
   Check(measured->GetTrimming(&trimming, &sign));
   assert(trimming.granularity == DWRITE_TRIMMING_GRANULARITY_NONE && !sign);
+
+  // Clear() must release the cached tabular IDWriteTypography COM object so
+  // no typography survives across factory/device resets.
+  const TextLayoutOptions tabular{TextLayoutStyle::Inherit, false, false, true};
+  auto numBefore = bounded.Get(factory, L"1234", format.Get(), 100, 30, tabular);
+  assert(numBefore);
+  ComPtr<IDWriteTypography> typoBefore;
+  Check(numBefore->GetTypography(0, typoBefore.GetAddressOf(), nullptr));
+  assert(typoBefore);
+  bounded.Clear();
+  auto numAfter = bounded.Get(factory, L"1234", format.Get(), 100, 30, tabular);
+  assert(numAfter);
+  ComPtr<IDWriteTypography> typoAfter;
+  Check(numAfter->GetTypography(0, typoAfter.GetAddressOf(), nullptr));
+  assert(typoAfter);
+  assert(typoAfter.Get() != typoBefore.Get());
 }
 
 void SavePng(IWICImagingFactory* factory, IWICBitmap* bitmap,

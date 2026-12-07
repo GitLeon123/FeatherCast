@@ -237,8 +237,8 @@ class PhoneService {
   struct Session;
 
  private:
-  void AcceptLoop(std::stop_token stop);
-  void BeaconLoop(std::stop_token stop);
+  void ServiceLoop(std::stop_token stop);
+  void AcceptPending(std::uintptr_t listener);
   void ScreenSendLoop(std::stop_token stop);
   void EmitScreenState(std::string id, std::string state, std::string detail = {});
   void HandleConnection(std::uintptr_t socket, std::uint32_t address);
@@ -247,7 +247,7 @@ class PhoneService {
                  std::chrono::steady_clock::time_point deadline);
   bool HandlePlainFrame(const std::shared_ptr<Session>& session,
                         const Bytes& frame);
-  void HandleSessionFrame(const std::shared_ptr<Session>& session,
+  bool HandleSessionFrame(const std::shared_ptr<Session>& session,
                           const Bytes& frame);
   // Queue a message on the session's writer. True means queued; a failed write
   // later closes the session. wait blocks while the queue is full.
@@ -274,12 +274,13 @@ class PhoneService {
   std::uint16_t port_ = 0;
   std::uintptr_t listenSocket_ = ~std::uintptr_t{0};
   void* acceptEvent_ = nullptr;
-  std::jthread acceptThread_;
-  std::jthread beaconThread_;
+  void* wakeEvent_ = nullptr;
+  std::jthread serviceThread_;
   std::jthread screenSendThread_;
-  std::condition_variable_any beaconWake_;
   std::condition_variable_any screenWake_;
-  std::uint64_t beaconRevision_ = 0;
+  bool screenSendExited_ = false;
+  long long beaconBurstUntilMs_ = 0;
+  bool beaconImmediate_ = false;
 
   mutable std::mutex mutex_;
   std::mutex stateSaveMutex_;
@@ -309,7 +310,8 @@ class PhoneService {
   std::map<std::string, PendingFile> pendingFiles_;
   struct Worker {
     std::jthread thread;
-    std::shared_ptr<std::atomic<bool>> done;
+    std::shared_ptr<std::atomic<bool>> busy;  // false once its logical slot is free
+    std::shared_ptr<std::atomic<bool>> done;  // true only after final Emit, safe to join
   };
   std::vector<Worker> workers_;
 };

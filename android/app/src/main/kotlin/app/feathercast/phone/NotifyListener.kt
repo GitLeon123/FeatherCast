@@ -11,19 +11,25 @@ import android.graphics.Canvas
 import android.os.Bundle
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import android.util.Log
+import android.util.LruCache
 import androidx.core.app.NotificationManagerCompat
 import app.feathercast.protocol.ActionInfo
 import app.feathercast.protocol.PhoneMessages
 import app.feathercast.protocol.message
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.put
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
 
 /** Forwards phone notifications (messages, mail, …) to the PC. */
 class NotifyListener : NotificationListenerService() {
-    private val iconCache = ConcurrentHashMap<String, ByteArray>()
-    private val labelCache = ConcurrentHashMap<String, String>()
+    private val iconCache = LruCache<String, ByteArray>(48)
+    private val labelCache = LruCache<String, String>(128)
     private val actions = ConcurrentHashMap<String, Array<Notification.Action>>()
     // Post time of each notification sent to the PC, by key. Only the worker uses
     // these two, so the PC alerts once per post, also across reconnects.
@@ -33,7 +39,7 @@ class NotifyListener : NotificationListenerService() {
     override fun onListenerConnected() {
         active = this
         sendSnapshot()
-        MediaWatcher.start(applicationContext)
+        if (LinkManager.instance.isConnected) MediaWatcher.start(applicationContext)
         LinkManager.instance.refreshStatus()  // notification actions work again
     }
 
@@ -57,7 +63,7 @@ class NotifyListener : NotificationListenerService() {
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
         if (!forwardingEnabled() || !shouldForward(sbn)) return
-        worker.execute {
+        worker.launch {
             // An update the app posts as "only alert once" stays quiet on the PC too.
             val quietUpdate = sbn.key in forwarded &&
                 (sbn.notification.flags and Notification.FLAG_ONLY_ALERT_ONCE) != 0
@@ -66,12 +72,15 @@ class NotifyListener : NotificationListenerService() {
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification) {
-        if (!forwardingEnabled() || !shouldForward(sbn)) return
-        // On the same worker as post(), so a queued post cannot re-add the key afterwards.
-        worker.execute {
-            actions.remove(sbn.key)
-            forwarded.remove(sbn.key)
-            LinkManager.instance.send(message("notification.removed") { put("key", sbn.key) })
+        // Always clean up on the same serialized worker as post(), even when offline
+        // or when extras changed, so PendingIntents never leak and PC ghosts are cleared.
+        val key = sbn.key
+        worker.launch {
+            actions.remove(key)
+            val wasForwarded = forwarded.remove(key) != null
+            if (wasForwarded && forwardingEnabled()) {
+                LinkManager.instance.send(message("notification.removed") { put("key", key) })
+            }
         }
     }
 
@@ -99,12 +108,14 @@ class NotifyListener : NotificationListenerService() {
         if (list.isEmpty()) actions.remove(sbn.key) else actions[sbn.key] = list
         val infos = list.mapIndexedNotNull { index, action ->
             val label = action.title?.toString().orEmpty()
-            if (label.isBlank() || action.actionIntent == null) null
-            else ActionInfo(index, label.take(40), action.remoteInputs?.any { it.allowFreeFormInput } == true)
+            val inputs = action.remoteInputs.orEmpty()
+            val hasFreeForm = inputs.any { it.allowFreeFormInput }
+            if (label.isBlank() || action.actionIntent == null || (inputs.isNotEmpty() && !hasFreeForm)) null
+            else ActionInfo(index, label.safeTake(40), hasFreeForm)
         }
         val sent = LinkManager.instance.send(
             PhoneMessages.notificationPosted(
-                sbn.key, sbn.packageName, appLabel(sbn.packageName), title.take(200), text.take(1000), sbn.postTime, infos,
+                sbn.key, sbn.packageName, appLabel(sbn.packageName), title.safeTake(200), text.safeTake(1000), sbn.postTime, infos,
                 alert,
             ),
             appIcon(sbn.packageName),
@@ -119,10 +130,11 @@ class NotifyListener : NotificationListenerService() {
         val fillIn = Intent()
         val inputs = action.remoteInputs.orEmpty()
         if (inputs.isNotEmpty()) {
-            if (text.isEmpty()) return
+            val freeForm = inputs.filter { it.allowFreeFormInput }.toTypedArray()
+            if (freeForm.isEmpty() || text.isEmpty()) return
             val results = Bundle()
-            inputs.forEach { results.putCharSequence(it.resultKey, text) }
-            RemoteInput.addResultsToIntent(inputs, fillIn, results)
+            freeForm.forEach { results.putCharSequence(it.resultKey, text) }
+            RemoteInput.addResultsToIntent(freeForm, fillIn, results)
         }
         try {
             intent.send(this, 0, fillIn)
@@ -130,26 +142,43 @@ class NotifyListener : NotificationListenerService() {
         }
     }
 
-    private fun appLabel(pkg: String): String = labelCache.getOrPut(pkg) {
-        try {
+    private fun String.safeTake(limit: Int): String {
+        if (length <= limit) return this
+        var end = limit
+        if (end > 0 && Character.isHighSurrogate(this[end - 1])) end--
+        return substring(0, end)
+    }
+
+    private fun appLabel(pkg: String): String {
+        labelCache.get(pkg)?.let { return it }
+        val resolved = try {
             packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
         } catch (_: Exception) {
             pkg
         }
+        labelCache.put(pkg, resolved)
+        return resolved
     }
 
-    private fun appIcon(pkg: String): ByteArray = iconCache.getOrPut(pkg) {
-        try {
+    private fun appIcon(pkg: String): ByteArray {
+        iconCache.get(pkg)?.let { return it }
+        val encoded = try {
             val drawable = packageManager.getApplicationIcon(pkg)
             val size = 64
             val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(bitmap)
-            drawable.setBounds(0, 0, size, size)
-            drawable.draw(canvas)
-            ByteArrayOutputStream().also { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
+            try {
+                val canvas = Canvas(bitmap)
+                drawable.setBounds(0, 0, size, size)
+                drawable.draw(canvas)
+                ByteArrayOutputStream().also { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
+            } finally {
+                bitmap.recycle()
+            }
         } catch (_: Exception) {
             ByteArray(0)
         }
+        iconCache.put(pkg, encoded)
+        return encoded
     }
 
     private fun snapshot() {
@@ -181,7 +210,10 @@ class NotifyListener : NotificationListenerService() {
 
     companion object {
         @Volatile private var active: NotifyListener? = null
-        private val worker = Executors.newSingleThreadExecutor()
+        private val worker = CoroutineScope(
+            SupervisorJob() + Dispatchers.IO.limitedParallelism(1) +
+                CoroutineExceptionHandler { _, error -> Log.w("FeatherCast", "Notification worker failed", error) },
+        )
 
         fun hasAccess(context: Context): Boolean =
             NotificationManagerCompat.getEnabledListenerPackages(context).contains(context.packageName)
@@ -195,11 +227,11 @@ class NotifyListener : NotificationListenerService() {
         fun sendSnapshot() {
             val listener = active ?: return
             if (!listener.forwardingEnabled()) return
-            worker.execute { listener.snapshot() }
+            worker.launch { listener.snapshot() }
         }
 
         fun clearOnPc() {
-            worker.execute { LinkManager.instance.send(message("notifications.reset")) }
+            worker.launch { LinkManager.instance.send(message("notifications.reset")) }
         }
 
         fun dismiss(key: String) {
@@ -209,7 +241,7 @@ class NotifyListener : NotificationListenerService() {
         fun performAction(key: String, index: Int, text: String) {
             val listener = active ?: return
             if (key.isEmpty() || index < 0 || !PhoneApp.instance.store.sendNotifications) return
-            worker.execute { listener.runAction(key, index, text) }
+            worker.launch { listener.runAction(key, index, text) }
         }
     }
 }

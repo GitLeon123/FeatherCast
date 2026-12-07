@@ -5,6 +5,8 @@
 #include "settings_io.hpp"
 #include "storage.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <functional>
 #include <mutex>
@@ -102,12 +104,17 @@ class PersistenceService {
   StorageStartupState LoadStorageForStartup(std::size_t fileLimit,
                                             std::size_t clipboardLimit,
                                             bool loadFiles = true,
-                                            std::size_t clipboardRetentionDays = 0);
+                                            std::size_t clipboardRetentionDays = 0,
+                                            bool loadClipboard = true);
   // Loads the persisted file index on demand, which keeps startup cheap when
   // the Files scope is not used. The result arrives as FileIndexLoaded.
   bool LoadFileIndexAsync(std::size_t limit, std::uint64_t generation);
 
-  void Start();
+  void Start(
+      std::chrono::milliseconds idleTimeout = std::chrono::seconds(15));
+  bool IsStorageOpen() const noexcept {
+    return storageOpen_.load(std::memory_order_acquire);
+  }
   // With drainPending, queued writes (settings, clipboard, timers) still
   // complete. File index loads and merges are deferrable: they are skipped or
   // abandoned without writing, since the next start rescans the roots anyway
@@ -136,6 +143,7 @@ class PersistenceService {
 
  private:
   bool EnsureStorageOpen();
+  void CloseStorage();
   void Emit(Event event) const;
   void EmitWorkerFailure(const std::wstring& operation) const;
   void SettingsSaveLoop(std::stop_token stopToken);
@@ -154,6 +162,8 @@ class PersistenceService {
 
   std::mutex deferrableMutex_;
   std::stop_source deferrableStop_;
+  bool integrityCheckedThisSession_ = false;
+  std::atomic<bool> storageOpen_{false};
 };
 
 }  // namespace feathercast::persistence

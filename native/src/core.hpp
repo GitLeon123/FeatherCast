@@ -16,6 +16,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -561,26 +562,107 @@ inline std::uint64_t TokenLengthWindowMask(size_t queryLen, int maxDistance) noe
   return mask;
 }
 
+inline bool IsAsciiBoundary(wchar_t prev, wchar_t cur) noexcept {
+  if (prev == L' ' || prev == L'\t' || prev == L'\r' || prev == L'\n' ||
+      prev == L'\v' || prev == L'\f' || prev == L'.' || prev == L'_' ||
+      prev == L'-' || prev == L'\\' || prev == L'/') {
+    return true;
+  }
+  return (prev >= L'a' && prev <= L'z') && (cur >= L'A' && cur <= L'Z');
+}
+
+struct ExtraBoundaryBits {
+  std::unique_ptr<std::vector<std::uint64_t>> words;
+
+  ExtraBoundaryBits() = default;
+  ExtraBoundaryBits(const ExtraBoundaryBits& other)
+      : words(other.words
+                  ? std::make_unique<std::vector<std::uint64_t>>(*other.words)
+                  : nullptr) {}
+  ExtraBoundaryBits& operator=(const ExtraBoundaryBits& other) {
+    if (this != &other) {
+      words = other.words
+                  ? std::make_unique<std::vector<std::uint64_t>>(*other.words)
+                  : nullptr;
+    }
+    return *this;
+  }
+  ExtraBoundaryBits(ExtraBoundaryBits&&) noexcept = default;
+  ExtraBoundaryBits& operator=(ExtraBoundaryBits&&) noexcept = default;
+};
+
 struct PreparedField {
-  // Case-preserved text indexed like `normalized` (see BoundaryText).
-  std::wstring raw;
   std::wstring normalized;
   std::vector<TokenSpan> tokens;
   std::wstring acronym;
   std::uint64_t charMask = 0;
   std::uint64_t tokenLenMask = 0;
+  // Compact bitset of BoundaryBefore(BoundaryText(text, normalized), index)
+  // positions. Bits 0..63 live inline (0 heap bytes for <=64-char fields);
+  // longer fields spill into `extraBoundaryBits`.
+  std::uint64_t boundaryMask = 0;
+  ExtraBoundaryBits extraBoundaryBits;
   double weight = 1.0;
   SearchFieldKind kind = SearchFieldKind::Name;
+
+  void SetBoundaryBit(size_t index) {
+    if (index < 64) {
+      boundaryMask |= (std::uint64_t{1} << index);
+      return;
+    }
+    const size_t word = (index - 64) >> 6;
+    if (!extraBoundaryBits.words) {
+      extraBoundaryBits.words =
+          std::make_unique<std::vector<std::uint64_t>>(word + 1, 0);
+    } else if (extraBoundaryBits.words->size() <= word) {
+      extraBoundaryBits.words->resize(word + 1, 0);
+    }
+    (*extraBoundaryBits.words)[word] |=
+        (std::uint64_t{1} << ((index - 64) & 63u));
+  }
+
+  [[nodiscard]] bool BoundaryBeforeIndex(size_t index) const noexcept {
+    if (index == 0) return true;
+    if (index < 64) {
+      return (boundaryMask & (std::uint64_t{1} << index)) != 0;
+    }
+    if (!extraBoundaryBits.words) return false;
+    const size_t word = (index - 64) >> 6;
+    if (word >= extraBoundaryBits.words->size()) return false;
+    return ((*extraBoundaryBits.words)[word] &
+            (std::uint64_t{1} << ((index - 64) & 63u))) != 0;
+  }
 };
 
 struct PreparedSearchItem {
   SearchItem item;
   std::vector<PreparedField> fields;
-  std::wstring normalizedName;
-  std::vector<std::wstring> normalizedAliases;
-  std::wstring lowerName;
+  // Populated only when Lower(item.name) differs from NormalizedName() (e.g.
+  // diacritics or uncollapsed whitespace); empty reuses fields[0].normalized.
+  std::wstring lowerNameOverride;
   bool isWindow = false;
   bool isAliasSource = false;
+  bool hasAlias = false;
+
+  [[nodiscard]] const std::wstring& NormalizedName() const noexcept {
+    static const std::wstring kEmpty;
+    return fields.empty() ? kEmpty : fields.front().normalized;
+  }
+
+  [[nodiscard]] std::wstring_view LowerName() const noexcept {
+    return lowerNameOverride.empty() ? std::wstring_view(NormalizedName())
+                                     : std::wstring_view(lowerNameOverride);
+  }
+
+  [[nodiscard]] bool HasExactAlias(
+      std::wstring_view normalizedQuery) const noexcept {
+    if (!hasAlias) return false;
+    for (size_t i = 1; i < fields.size(); ++i) {
+      if (fields[i].kind != SearchFieldKind::Alias) break;
+      if (fields[i].normalized == normalizedQuery) return true;
+    }
+    return false;
+  }
 };
 
 struct SearchOptions {
@@ -624,27 +706,38 @@ inline PreparedField PrepareField(std::wstring text, double weight,
       text.begin(), text.end(),
       [](wchar_t ch) { return ch < 0x80 && ch != L'^' && ch != L'`'; });
   if (fastAscii) {
-    field.raw.reserve(text.size());
     field.normalized.reserve(text.size());
     bool pendingSpace = false;
+    wchar_t prevRaw = 0;
     for (const wchar_t ch : text) {
       if (ch == L' ' || ch == L'\t' || ch == L'\r' || ch == L'\n' ||
           ch == L'\v' || ch == L'\f') {
-        if (!field.raw.empty()) pendingSpace = true;
+        if (!field.normalized.empty()) pendingSpace = true;
         continue;
       }
       if (pendingSpace) {
-        field.raw.push_back(L' ');
+        const size_t spaceIdx = field.normalized.size();
+        if (spaceIdx == 0 || IsAsciiBoundary(prevRaw, L' ')) {
+          field.SetBoundaryBit(spaceIdx);
+        }
         field.normalized.push_back(L' ');
+        prevRaw = L' ';
         pendingSpace = false;
       }
-      field.raw.push_back(ch);
+      const size_t idx = field.normalized.size();
+      if (idx == 0 || IsAsciiBoundary(prevRaw, ch)) {
+        field.SetBoundaryBit(idx);
+      }
+      prevRaw = ch;
       field.normalized.push_back(
           (ch >= L'A' && ch <= L'Z') ? static_cast<wchar_t>(ch + (L'a' - L'A')) : ch);
     }
   } else {
     field.normalized = Normalize(text);
-    field.raw = BoundaryText(text, field.normalized);
+    const std::wstring raw = BoundaryText(text, field.normalized);
+    for (size_t idx = 0; idx < raw.size(); ++idx) {
+      if (BoundaryBefore(raw, idx)) field.SetBoundaryBit(idx);
+    }
   }
   field.tokens = TokenSpansNormalized(field.normalized);
   field.charMask = BuildCharMask(field.normalized);
@@ -667,7 +760,6 @@ inline PreparedSearchItem PrepareSearchItem(SearchItem item) {
   const auto& stored = prepared.item;
   prepared.isWindow = stored.kind == L"window";
   prepared.isAliasSource = stored.source == L"alias";
-  prepared.lowerName = Lower(stored.name);
   prepared.fields.reserve(1 + stored.aliases.size() +
                           (!stored.keywords.empty() ? 1 : 0) +
                           (!stored.processName.empty() ? 1 : 0) +
@@ -675,11 +767,14 @@ inline PreparedSearchItem PrepareSearchItem(SearchItem item) {
                                    !stored.exe.empty() ? 1 : 0));
   prepared.fields.push_back(
       PrepareField(stored.name, 1.0, SearchFieldKind::Name));
-  prepared.normalizedName = prepared.fields.front().normalized;
+  std::wstring lowerName = Lower(stored.name);
+  if (lowerName != prepared.NormalizedName()) {
+    prepared.lowerNameOverride = std::move(lowerName);
+  }
   for (const auto& alias : stored.aliases) {
     const auto validation = ValidateAlias(alias);
     if (!validation.valid) continue;
-    prepared.normalizedAliases.push_back(validation.normalized);
+    prepared.hasAlias = true;
     prepared.fields.push_back(
         PrepareField(validation.value, 1.0, SearchFieldKind::Alias));
   }
@@ -742,7 +837,6 @@ inline TextMatch MatchPreparedTextWithMask(const PreparedQueryToken& queryToken,
                                            bool allowApproximate = true) {
   const std::wstring_view q = queryToken.text;
   const std::wstring& t = target.normalized;
-  const std::wstring& raw = target.raw;
   if (q.empty() || t.empty()) return {};
 
   const std::uint64_t missingChars = queryToken.charMask & ~target.charMask;
@@ -769,7 +863,7 @@ inline TextMatch MatchPreparedTextWithMask(const PreparedQueryToken& queryToken,
 
     const size_t substring = t.find(q);
     if (substring != std::wstring::npos) {
-      const bool boundary = BoundaryBefore(raw, substring);
+      const bool boundary = target.BoundaryBeforeIndex(substring);
       MatchClass matchClass = MatchClass::General;
       if ((target.kind == SearchFieldKind::Name ||
            target.kind == SearchFieldKind::Alias) &&
@@ -824,7 +918,7 @@ inline TextMatch MatchPreparedTextWithMask(const PreparedQueryToken& queryToken,
     if (t[ti] == q[qi]) {
       score += 16.0;
       if (static_cast<int>(ti) == previous + 1) score += 12.0;
-      if (BoundaryBefore(raw, ti)) score += 10.0;
+      if (target.BoundaryBeforeIndex(ti)) score += 10.0;
       previous = static_cast<int>(ti);
       ++qi;
     }
@@ -948,26 +1042,32 @@ inline ItemScore ScorePreparedItemDetailedPrepared(
     textScore += best.score;
   }
 
-  if (prepared.normalizedName == normalizedQuery) {
+  const auto& normalizedName = prepared.NormalizedName();
+  if (normalizedName == normalizedQuery) {
     weakestClass = MatchClass::ExactName;
     textScore += 2500.0;
-  } else if (prepared.normalizedName.size() >= normalizedQuery.size() &&
-             prepared.normalizedName.compare(0, normalizedQuery.size(),
-                                             normalizedQuery) == 0) {
+  } else if (normalizedName.size() >= normalizedQuery.size() &&
+             normalizedName.compare(0, normalizedQuery.size(),
+                                    normalizedQuery) == 0) {
     weakestClass = std::max(weakestClass, MatchClass::NamePrefix);
     textScore += 600.0;
   }
-  for (const auto& normalizedAlias : prepared.normalizedAliases) {
-    if (normalizedAlias == normalizedQuery) {
-      weakestClass = MatchClass::ExactName;
-      textScore += 2500.0;
-      break;
-    }
-    if (normalizedAlias.size() >= normalizedQuery.size() &&
-        normalizedAlias.compare(0, normalizedQuery.size(), normalizedQuery) == 0) {
-      weakestClass = std::max(weakestClass, MatchClass::NamePrefix);
-      textScore += 600.0;
-      break;
+  if (prepared.hasAlias) {
+    for (size_t i = 1; i < prepared.fields.size(); ++i) {
+      const auto& field = prepared.fields[i];
+      if (field.kind != SearchFieldKind::Alias) break;
+      if (field.normalized == normalizedQuery) {
+        weakestClass = MatchClass::ExactName;
+        textScore += 2500.0;
+        break;
+      }
+      if (field.normalized.size() >= normalizedQuery.size() &&
+          field.normalized.compare(0, normalizedQuery.size(),
+                                   normalizedQuery) == 0) {
+        weakestClass = std::max(weakestClass, MatchClass::NamePrefix);
+        textScore += 600.0;
+        break;
+      }
     }
   }
 
@@ -1027,8 +1127,8 @@ inline bool BetterPreparedMatch(const PreparedSearchMatch& a,
   const double bCombined = b.score.text + b.score.personalization;
   if (aCombined != bCombined) return aCombined > bCombined;
   if (a.score.text != b.score.text) return a.score.text > b.score.text;
-  const auto& aName = items[a.index].lowerName;
-  const auto& bName = items[b.index].lowerName;
+  const auto aName = items[a.index].LowerName();
+  const auto bName = items[b.index].LowerName();
   if (aName != bName) return aName < bName;
   return a.index < b.index;
 }
@@ -1413,13 +1513,20 @@ inline std::vector<size_t> Search(const std::wstring& query, const std::vector<S
   const std::wstring normalizedQuery = Normalize(query);
   const std::vector<std::wstring> queryTokens =
       TokensNormalized(normalizedQuery);
+  const PreparedQueryToken normalizedQueryToken =
+      MakePreparedQueryToken(normalizedQuery);
+  std::vector<PreparedQueryToken> preparedTokens;
+  preparedTokens.reserve(queryTokens.size());
+  for (const auto& token : queryTokens) {
+    preparedTokens.push_back(MakePreparedQueryToken(token));
+  }
 
   std::vector<Scored> scored;
   scored.reserve(items.size());
   for (size_t i = 0; i < items.size(); ++i) {
-    ItemScore score = ScorePreparedItemDetailed(
-        normalizedQuery, queryTokens, PrepareSearchItem(items[i]), recentIds,
-        now);
+    ItemScore score = ScorePreparedItemDetailedPrepared(
+        normalizedQueryToken, preparedTokens, PrepareSearchItem(items[i]),
+        recentIds, now);
     if (score.Matched()) {
       scored.push_back({i, score, Lower(items[i].name)});
     }

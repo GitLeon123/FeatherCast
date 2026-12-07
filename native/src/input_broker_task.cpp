@@ -52,7 +52,8 @@ std::wstring MutexName() {
 
 bool StartScheduledBroker(const std::wstring& brokerPath) {
   const HRESULT initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-  if (FAILED(initialized)) return false;
+  const bool shouldUninitialize = SUCCEEDED(initialized);
+  if (FAILED(initialized) && initialized != RPC_E_CHANGED_MODE) return false;
   const bool started = [&] {
     ComPtr<ITaskService> service;
     if (FAILED(CoCreateInstance(CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER,
@@ -86,7 +87,7 @@ bool StartScheduledBroker(const std::wstring& brokerPath) {
     ComPtr<IRunningTask> running;
     return SUCCEEDED(task->Run(empty, &running));
   }();
-  CoUninitialize();
+  if (shouldUninitialize) CoUninitialize();
   return started;
 }
 

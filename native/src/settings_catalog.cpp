@@ -3,38 +3,37 @@
 #include "core.hpp"
 #include "web_search.hpp"
 
+#include <iterator>
+#include <memory>
+#include <mutex>
 #include <set>
 
 namespace feathercast::settings_catalog {
+namespace {
 
-const std::vector<CategoryDescriptor>& Categories() {
-  using app::HitType;
-  using app::SettingsCategory;
-  static const std::vector<CategoryDescriptor> categories = {
-      {SettingsCategory::Shortcut, HitType::SettingsShortcutCategory,
-       L"Shortcut", L"Shortcut settings"},
-      {SettingsCategory::General, HitType::SettingsGeneralCategory,
-       L"General", L"General settings"},
-      {SettingsCategory::Results, HitType::SettingsResultsCategory,
-       L"Results", L"Results settings"},
-      {SettingsCategory::Library, HitType::SettingsLibraryCategory,
-       L"Library", L"Snippet and quicklink library"},
-      {SettingsCategory::Privacy, HitType::SettingsPrivacyCategory,
-       L"Privacy", L"Privacy settings"},
-      {SettingsCategory::Extensions, HitType::SettingsExtensionsCategory,
-       L"Extensions", L"Extensions settings"},
-      {SettingsCategory::Appearance, HitType::SettingsAppearanceCategory,
-       L"Appearance", L"Appearance settings"},
-      {SettingsCategory::Maintenance, HitType::SettingsMaintenanceCategory,
-       L"Maintenance", L"Maintenance settings"},
-  };
-  return categories;
-}
+using app::HitType;
+using app::SettingsCategory;
 
-const std::vector<SettingDescriptor>& Catalog() {
-  using app::HitType;
-  using app::SettingsCategory;
-  static const std::vector<SettingDescriptor> controls = {
+constexpr CategoryDescriptor kCategoriesData[] = {
+    {SettingsCategory::Shortcut, HitType::SettingsShortcutCategory,
+     L"Shortcut", L"Shortcut settings"},
+    {SettingsCategory::General, HitType::SettingsGeneralCategory,
+     L"General", L"General settings"},
+    {SettingsCategory::Results, HitType::SettingsResultsCategory,
+     L"Results", L"Results settings"},
+    {SettingsCategory::Library, HitType::SettingsLibraryCategory,
+     L"Library", L"Snippet and quicklink library"},
+    {SettingsCategory::Privacy, HitType::SettingsPrivacyCategory,
+     L"Privacy", L"Privacy settings"},
+    {SettingsCategory::Extensions, HitType::SettingsExtensionsCategory,
+     L"Extensions", L"Extensions settings"},
+    {SettingsCategory::Appearance, HitType::SettingsAppearanceCategory,
+     L"Appearance", L"Appearance settings"},
+    {SettingsCategory::Maintenance, HitType::SettingsMaintenanceCategory,
+     L"Maintenance", L"Maintenance settings"},
+};
+
+constexpr SettingDescriptor kControlsData[] = {
       {L"shortcut.record", SettingsCategory::Shortcut, HitType::RecordShortcut,
        ControlKind::Custom, L"Record New Shortcut",
        L"Press a new global shortcut. It applies as soon as you press it; Esc cancels.",
@@ -286,39 +285,66 @@ const std::vector<SettingDescriptor>& Catalog() {
        ControlKind::Action, L"Reset All Settings",
        L"Restore default settings. Snippets, library items, and paired phones are kept.",
        L"Reset all settings"},
-  };
+};
+
+std::mutex gSearchCacheMutex;
+std::shared_ptr<const std::vector<core::PreparedSearchItem>> gSearchItems;
+
+std::shared_ptr<const std::vector<core::PreparedSearchItem>>
+PreparedSearchItems() {
+  {
+    std::lock_guard lock(gSearchCacheMutex);
+    if (gSearchItems) return gSearchItems;
+  }
+  auto built = std::make_shared<std::vector<core::PreparedSearchItem>>();
+  built->reserve(std::size(kControlsData));
+  for (const auto& descriptor : kControlsData) {
+    core::SearchItem item;
+    item.id = std::wstring(descriptor.stableId);
+    item.name = std::wstring(descriptor.label);
+    item.keywords = {std::wstring(descriptor.description),
+                     std::wstring(descriptor.accessibleName),
+                     std::wstring(descriptor.stableId)};
+    if (const auto* category = FindCategory(descriptor.category)) {
+      item.keywords.push_back(std::wstring(category->label));
+      item.keywords.push_back(std::wstring(category->accessibleName));
+    }
+    built->push_back(core::PrepareSearchItem(std::move(item)));
+  }
+  std::lock_guard lock(gSearchCacheMutex);
+  if (!gSearchItems) gSearchItems = built;
+  return gSearchItems;
+}
+
+}  // namespace
+
+const std::span<const CategoryDescriptor>& Categories() {
+  static constexpr std::span<const CategoryDescriptor> categories{kCategoriesData};
+  return categories;
+}
+
+const std::span<const SettingDescriptor>& Catalog() {
+  static constexpr std::span<const SettingDescriptor> controls{kControlsData};
   return controls;
+}
+
+void FreeSettingsCatalogMemory() {
+  std::shared_ptr<const std::vector<core::PreparedSearchItem>> dropped;
+  {
+    std::lock_guard lock(gSearchCacheMutex);
+    dropped = std::move(gSearchItems);
+  }
 }
 
 std::vector<const SettingDescriptor*> Search(const std::wstring& query) {
   const auto trimmed = core::Trim(query);
   if (trimmed.empty()) return {};
 
-  // The catalog never changes, so the search items are built once. Both the
-  // Settings window and the launcher's global search use this function.
-  static const std::vector<core::PreparedSearchItem> items = [] {
-    std::vector<core::PreparedSearchItem> built;
-    built.reserve(Catalog().size());
-    for (const auto& descriptor : Catalog()) {
-      core::SearchItem item;
-      item.id = std::wstring(descriptor.stableId);
-      item.name = std::wstring(descriptor.label);
-      item.keywords = {std::wstring(descriptor.description),
-                       std::wstring(descriptor.accessibleName),
-                       std::wstring(descriptor.stableId)};
-      if (const auto* category = FindCategory(descriptor.category)) {
-        item.keywords.push_back(std::wstring(category->label));
-        item.keywords.push_back(std::wstring(category->accessibleName));
-      }
-      built.push_back(core::PrepareSearchItem(item));
-    }
-    return built;
-  }();
-
-  const auto matches = core::SearchPrepared(trimmed, items);
+  const auto items = PreparedSearchItems();
+  const auto matches = core::SearchPrepared(trimmed, *items);
   std::vector<const SettingDescriptor*> results;
   results.reserve(matches.size());
-  for (const auto index : matches) results.push_back(&Catalog()[index]);
+  for (const auto index : matches) results.push_back(&kControlsData[index]);
   return results;
 }
 

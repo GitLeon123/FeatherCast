@@ -1,6 +1,8 @@
 #include "file_index_service.hpp"
 
+#include "extension_protocol.hpp"
 #include "filesystem_semantics.hpp"
+#include "sqlite3.h"
 
 #include <windows.h>
 
@@ -393,7 +395,7 @@ struct FileIndexService::WatcherGroup {
     std::filesystem::path path;
     HANDLE directory = INVALID_HANDLE_VALUE;
     OVERLAPPED overlapped{};
-    alignas(DWORD) std::array<std::byte, 64 * 1024> buffer{};
+    alignas(DWORD) std::array<std::byte, 16 * 1024> buffer{};
     bool ioPending = false;
     bool broken = false;
     bool delivered = false;
@@ -426,13 +428,62 @@ struct FileIndexService::WatcherGroup {
   }
 };
 
-FileIndexService::FileIndexService(ResultSink sink, ErrorSink errors)
-    : sink_(std::move(sink)), errors_(std::move(errors)) {}
+FileIndexService::FileIndexService(ResultSink sink, ErrorSink errors,
+                                   std::filesystem::path databasePath)
+    : sink_(std::move(sink)),
+      errors_(std::move(errors)),
+      databasePath_(std::move(databasePath)) {}
 
 FileIndexService::~FileIndexService() { Stop(); }
 
-void FileIndexService::Start() {
+void FileIndexService::SetDatabasePath(std::filesystem::path databasePath) {
   std::lock_guard lock(mutex_);
+  databasePath_ = std::move(databasePath);
+}
+
+FileIndexService::ContentRecords
+FileIndexService::LoadContentRecordsFromDatabase(
+    const std::filesystem::path& databasePath) {
+  ContentRecords records;
+  if (databasePath.empty()) return records;
+  sqlite3* db = nullptr;
+  const std::string utf8 = extensions::WideToUtf8(databasePath.wstring());
+  if (sqlite3_open_v2(utf8.c_str(), &db,
+                      SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nullptr) !=
+      SQLITE_OK) {
+    if (db) sqlite3_close(db);
+    return records;
+  }
+  sqlite3_busy_timeout(db, 1000);
+  sqlite3_stmt* stmt = nullptr;
+  if (sqlite3_prepare_v2(
+          db,
+          "SELECT path, last_write_time, size, content_state, content_bytes "
+          "FROM file_index WHERE content_state IN (1, 4);",
+          -1, &stmt, nullptr) == SQLITE_OK) {
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+      const auto* raw =
+          static_cast<const wchar_t*>(sqlite3_column_text16(stmt, 0));
+      const int bytes = sqlite3_column_bytes16(stmt, 0);
+      if (!raw || bytes <= 0) continue;
+      std::wstring path(raw, raw + bytes / static_cast<int>(sizeof(wchar_t)));
+      ContentRecord record;
+      record.lastWriteTime = sqlite3_column_int64(stmt, 1);
+      record.size = sqlite3_column_int64(stmt, 2);
+      record.contentState = sqlite3_column_int(stmt, 3);
+      record.contentBytes = sqlite3_column_int64(stmt, 4);
+      records.insert_or_assign(std::move(path), record);
+    }
+    sqlite3_finalize(stmt);
+  }
+  sqlite3_close(db);
+  return records;
+}
+
+void FileIndexService::Start(std::chrono::milliseconds idleTimeout) {
+  std::lock_guard lock(mutex_);
+  idleTimeout_ =
+      idleTimeout.count() > 0 ? idleTimeout : kWorkerIdleTimeout;
   stopping_ = false;
   stoppingAtomic_.store(false, std::memory_order_release);
   started_ = true;
@@ -447,8 +498,25 @@ void FileIndexService::EnsureWorker() {
       if (worker_.joinable()) {
         toJoin = std::move(worker_);
       } else {
+        auto gate = exitGate_;
+        {
+          std::lock_guard gateLock(gate->mutex);
+          ++gate->active;
+        }
         workerActive_ = true;
-        worker_ = std::jthread([this](std::stop_token token) { WorkerLoop(token); });
+        try {
+          worker_ = std::jthread([this, gate](std::stop_token token) {
+            WorkerLoop(token, gate);
+          });
+        } catch (...) {
+          workerActive_ = false;
+          {
+            std::lock_guard gateLock(gate->mutex);
+            if (gate->active > 0) --gate->active;
+          }
+          gate->cv.notify_all();
+          throw;
+        }
         return;
       }
     }
@@ -457,8 +525,10 @@ void FileIndexService::EnsureWorker() {
 }
 
 void FileIndexService::Stop() {
+  std::shared_ptr<ExitGate> gate;
   {
     std::lock_guard lock(mutex_);
+    gate = exitGate_;
     if (!started_ && !worker_.joinable()) {
       stopping_ = false;
       stoppingAtomic_.store(false, std::memory_order_release);
@@ -478,6 +548,10 @@ void FileIndexService::Stop() {
     toJoin = std::move(worker_);
   }
   if (toJoin.joinable()) toJoin.join();
+  if (gate) {
+    std::unique_lock gateLock(gate->mutex);
+    gate->cv.wait(gateLock, [&] { return gate->active == 0; });
+  }
   StopWatchers();
   std::lock_guard lock(mutex_);
   stopping_ = false;
@@ -486,7 +560,8 @@ void FileIndexService::Stop() {
   rebuildPending_ = false;
   restartWatchersPending_ = false;
   ResetRetries();
-  watchFailures_.clear();
+  std::vector<std::wstring>{}.swap(unavailableRoots_);
+  std::unordered_map<std::wstring, std::size_t>{}.swap(watchFailures_);
   ForgetContentRecords();
 }
 
@@ -498,7 +573,8 @@ void FileIndexService::Pause() {
     rebuildPending_ = false;
     restartWatchersPending_ = false;
     ResetRetries();
-    watchFailures_.clear();
+    std::vector<std::wstring>{}.swap(unavailableRoots_);
+    std::unordered_map<std::wstring, std::size_t>{}.swap(watchFailures_);
     ForgetContentRecords();
   }
   StopWatchers();
@@ -506,7 +582,8 @@ void FileIndexService::Pause() {
 }
 
 void FileIndexService::ForgetContentRecords() {
-  contentRecords_.clear();
+  ContentRecords{}.swap(contentRecords_);
+  contentRecordsDroppedForIdle_ = false;
   ++contentEpoch_;
 }
 
@@ -620,7 +697,11 @@ void FileIndexService::RestartWatchers(const IndexRequest& request) {
   group->iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 1);
   if (!group->iocp) return;
 
+  std::set<std::wstring> watchedKeys;
   for (const auto& root : request.roots) {
+    if (!watchedKeys.insert(filesystem_semantics::PathKey(root)).second) {
+      continue;
+    }
     const std::filesystem::path path(root);
     if (!FixedLocalRoot(path)) continue;
     HANDLE directory = CreateFileW(
@@ -773,8 +854,16 @@ void FileIndexService::StopWatchers() {
   watcherGroup_.reset();
 }
 
-void FileIndexService::WorkerLoop(std::stop_token token) {
+void FileIndexService::WorkerLoop(std::stop_token token,
+                                  std::shared_ptr<ExitGate> gate) {
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+  const auto releaseGate = [&gate]() {
+    {
+      std::lock_guard gateLock(gate->mutex);
+      if (gate->active > 0) --gate->active;
+    }
+    gate->cv.notify_all();
+  };
   for (;;) {
     IndexRequest request;
     bool restartWatchers = false;
@@ -784,18 +873,29 @@ void FileIndexService::WorkerLoop(std::stop_token token) {
       std::unique_lock lock(mutex_);
       if (!stopping_ && !token.stop_requested() && !rebuildPending_ &&
           !restartWatchersPending_) {
-        const bool woke = cv_.wait_for(lock, kWorkerIdleTimeout, [&] {
+        const bool woke = cv_.wait_for(lock, idleTimeout_, [&] {
           return stopping_ || token.stop_requested() || rebuildPending_ ||
                  restartWatchersPending_;
         });
         if (!woke && !stopping_ && !token.stop_requested() &&
             !rebuildPending_ && !restartWatchersPending_) {
+          if (!databasePath_.empty() && !contentRecords_.empty()) {
+            ContentRecords{}.swap(contentRecords_);
+            contentRecordsDroppedForIdle_ = true;
+          }
           workerActive_ = false;
+          std::jthread self = std::move(worker_);
+          lock.unlock();
+          // Detach immediately so idle exits close the Win32 thread handle.
+          if (self.joinable()) self.detach();
+          releaseGate();
           return;
         }
       }
       if (stopping_ || token.stop_requested()) {
         workerActive_ = false;
+        lock.unlock();
+        releaseGate();
         return;
       }
       if (paused_) {
@@ -808,6 +908,8 @@ void FileIndexService::WorkerLoop(std::stop_token token) {
         cv_.wait_until(lock, rebuildAfter_);
         if (stopping_ || token.stop_requested()) {
           workerActive_ = false;
+          lock.unlock();
+          releaseGate();
           return;
         }
       }
@@ -840,17 +942,28 @@ void FileIndexService::WorkerLoop(std::stop_token token) {
       if (rootReturned) restartWatchers = true;
       ContentRecords previous;
       std::uint64_t epoch = 0;
+      std::filesystem::path reloadDbPath;
       {
         std::lock_guard lock(mutex_);
         previous = std::move(contentRecords_);
         contentRecords_.clear();
         epoch = contentEpoch_;
+        if (previous.empty() && contentRecordsDroppedForIdle_ &&
+            !databasePath_.empty() && request.contentEnabled) {
+          reloadDbPath = databasePath_;
+          contentRecordsDroppedForIdle_ = false;
+        }
+      }
+      if (!reloadDbPath.empty()) {
+        previous = LoadContentRecordsFromDatabase(reloadDbPath);
       }
       if (restartWatchers && !token.stop_requested()) {
         RestartWatchers(request);
       }
       ContentRecords current;
-      auto status = Scan(request, token, previous, current);
+      bool moreContentPending = false;
+      auto status =
+          Scan(request, token, previous, current, moreContentPending);
       previous.clear();
       const bool needsRetry = status.unavailableRoots > 0;
       missingRoots.clear();
@@ -876,9 +989,17 @@ void FileIndexService::WorkerLoop(std::stop_token token) {
         // delivered leaves none, so the next scan reads every file again.
         if (delivered && contentEpoch_ == epoch) {
           contentRecords_ = std::move(current);
+          contentRecordsDroppedForIdle_ = false;
         }
         unavailableRoots_ = std::move(missingRoots);
-        if (needsRetry) {
+        if (delivered && moreContentPending && !rebuildPending_) {
+          // Continue indexing remaining file contents in bounded RAM batches.
+          rebuildPending_ = true;
+          probeOnly_ = false;
+          rebuildAfter_ = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(100);
+          cv_.notify_all();
+        } else if (needsRetry) {
           // A rebuild that is already pending (a watcher refresh or an
           // explicit request) rescans anyway and runs this check again.
           if (!rebuildPending_) {
@@ -904,7 +1025,9 @@ void FileIndexService::WorkerLoop(std::stop_token token) {
 IndexStatus FileIndexService::Scan(const IndexRequest& request,
                                    std::stop_token token,
                                    const ContentRecords& previous,
-                                   ContentRecords& current) const {
+                                   ContentRecords& current,
+                                   bool& moreContentPending) const {
+  moreContentPending = false;
   IndexStatus status;
   status.generation = request.generation;
   status.configuredRoots = request.roots;
@@ -1063,6 +1186,10 @@ IndexStatus FileIndexService::Scan(const IndexRequest& request,
 
   std::sort(discovered.begin(), discovered.end(), NewerEntry);
   if (request.contentEnabled) {
+    const std::size_t maxInMemoryChars =
+        request.maxInMemoryContentChars > 0 ? request.maxInMemoryContentChars
+                                            : (8u * 1024u * 1024u);
+    std::size_t inMemoryChars = 0;
     for (auto& entry : discovered) {
       if (token.stop_requested() || !IsCurrent(request.generation)) return status;
       YieldDuringInteraction();
@@ -1091,6 +1218,17 @@ IndexStatus FileIndexService::Scan(const IndexRequest& request,
         current.insert_or_assign(entry.path, known->second);
         continue;
       }
+      if (inMemoryChars > 0 && file_content::Supports(entry.path) &&
+          entry.size >= 0 &&
+          static_cast<std::size_t>(entry.size) <= file_content::kMaxIndexedBytes &&
+          (inMemoryChars >= maxInMemoryChars ||
+           inMemoryChars + static_cast<std::size_t>(entry.size) >
+               maxInMemoryChars)) {
+        // Defer remaining content extractions to a follow-up batch so peak
+        // decoded UTF-16 RAM stays bounded instead of growing up to 512 MB.
+        moreContentPending = true;
+        continue;
+      }
       auto extraction = file_content::Extract(entry.path,
                                               file_content::kMaxIndexedBytes,
                                               token);
@@ -1111,6 +1249,7 @@ IndexStatus FileIndexService::Scan(const IndexRequest& request,
       }
       entry.contentBytes = static_cast<long long>(extraction.sourceBytes);
       entry.contentText = std::move(extraction.text);
+      inMemoryChars += entry.contentText.size();
       status.indexedContentBytes += entry.contentBytes;
       ++status.indexedContentFiles;
       if (entry.lastWriteTime != 0) {

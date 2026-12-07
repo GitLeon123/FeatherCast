@@ -3,10 +3,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cwctype>
-#include <iomanip>
 #include <optional>
-#include <sstream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -41,15 +40,24 @@ inline std::wstring Normalize(std::wstring value) {
 }
 
 inline std::wstring TwoDigits(int value) {
-  std::wostringstream out;
-  out << std::setfill(L'0') << std::setw(2) << value;
-  return out.str();
+  if (value >= 0 && value < 100) {
+    return {static_cast<wchar_t>(L'0' + value / 10),
+            static_cast<wchar_t>(L'0' + value % 10)};
+  }
+  if (value < 0 && value > -10) {
+    return {L'-', static_cast<wchar_t>(L'0' - value)};
+  }
+  return std::to_wstring(value);
 }
 
 inline std::wstring FourDigits(int value) {
-  std::wostringstream out;
-  out << std::setfill(L'0') << std::setw(4) << value;
-  return out.str();
+  if (value >= 0 && value < 10000) {
+    return {static_cast<wchar_t>(L'0' + (value / 1000) % 10),
+            static_cast<wchar_t>(L'0' + (value / 100) % 10),
+            static_cast<wchar_t>(L'0' + (value / 10) % 10),
+            static_cast<wchar_t>(L'0' + value % 10)};
+  }
+  return std::to_wstring(value);
 }
 
 inline std::pair<int, unsigned> IsoWeek(std::chrono::year_month_day date) {
@@ -67,35 +75,43 @@ inline std::pair<int, unsigned> IsoWeek(std::chrono::year_month_day date) {
   return {static_cast<int>(isoYear), week};
 }
 
-inline std::optional<Result> Evaluate(std::wstring query,
+inline std::optional<Result> Evaluate(std::wstring_view query,
                                       const ClockSnapshot& clock) {
-  query = Normalize(std::move(query));
+  while (!query.empty() && std::iswspace(query.front()) != 0) query.remove_prefix(1);
+  while (!query.empty() && std::iswspace(query.back()) != 0) query.remove_suffix(1);
+  if (query.size() < 4 || query.size() > 14) return std::nullopt;
+
+  wchar_t buffer[16];
+  for (std::size_t i = 0; i < query.size(); ++i) {
+    buffer[i] = static_cast<wchar_t>(std::towlower(query[i]));
+  }
+  const std::wstring_view normalized(buffer, query.size());
   const int year = static_cast<int>(clock.localDate.year());
   const unsigned month = static_cast<unsigned>(clock.localDate.month());
   const unsigned day = static_cast<unsigned>(clock.localDate.day());
 
-  if (query == L"time" || query == L"local time") {
+  if (normalized == L"time" || normalized == L"local time") {
     return Result{L"local-time", L"Local Time",
                   TwoDigits(clock.localHour) + L":" +
                       TwoDigits(clock.localMinute) + L":" +
                       TwoDigits(clock.localSecond),
                   {L"time", L"local time", L"clock"}};
   }
-  if (query == L"date" || query == L"today") {
+  if (normalized == L"date" || normalized == L"today") {
     return Result{L"local-date", L"Local Date",
                   FourDigits(year) + L"-" +
                       TwoDigits(static_cast<int>(month)) + L"-" +
                       TwoDigits(static_cast<int>(day)),
                   {L"date", L"today", L"calendar"}};
   }
-  if (query == L"week number" || query == L"iso week") {
+  if (normalized == L"week number" || normalized == L"iso week") {
     const auto [isoYear, week] = IsoWeek(clock.localDate);
     return Result{L"iso-week", L"ISO Week",
                   FourDigits(isoYear) + L"-W" +
                       TwoDigits(static_cast<int>(week)),
                   {L"week", L"week number", L"iso week"}};
   }
-  if (query == L"unix time" || query == L"unix timestamp") {
+  if (normalized == L"unix time" || normalized == L"unix timestamp") {
     return Result{L"unix-time", L"Unix Time",
                   std::to_wstring(clock.epochSeconds),
                   {L"unix", L"timestamp", L"epoch"}};

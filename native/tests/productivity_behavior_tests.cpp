@@ -70,6 +70,29 @@ int main() {
   assert(timers::Expire(state, 10002).empty());
   assert(timers::Apply(state, {timers::Action::Restart, id}, 10002, 30));
   assert(state.timers.front().deadline == 12002);
+  // Backward clock steps must clamp Remaining() to duration so pausing never
+  // persists remaining > duration (which would fail SQLite validation on load).
+  assert(timers::Remaining(state.timers.front(), 1000) == 2000);
+  {
+    timers::State clockStep;
+    assert(timers::Apply(clockStep, *timers::Parse(L"timer 60s Tea"), 10000, 10));
+    const auto stepId = clockStep.timers.front().id;
+    assert(timers::Remaining(clockStep.timers.front(), 5000) == 60000);
+    assert(timers::Apply(clockStep, {timers::Action::Pause, stepId}, 5000, 20));
+    assert(clockStep.timers.front().phase == timers::Phase::Paused);
+    assert(clockStep.timers.front().remaining == 60000);
+
+    // Pausing an already-expired running timer finishes it instead of leaving
+    // it stuck as Paused with remaining == 0.
+    timers::State expiredPause;
+    assert(timers::Apply(expiredPause, *timers::Parse(L"timer 2s Egg"), 1000, 10));
+    const auto expId = expiredPause.timers.front().id;
+    assert(timers::Apply(expiredPause, {timers::Action::Pause, expId}, 5000, 20));
+    assert(expiredPause.timers.front().phase == timers::Phase::Finished);
+    assert(expiredPause.timers.front().remaining == 0);
+    // Finished timer offers Restart and Delete, never Resume.
+    assert(timers::Actions(expiredPause, expId).size() == 2);
+  }
   assert(timers::Apply(state, {timers::Action::StopwatchStart}, 0, 100));
   assert(state.stopwatch.Elapsed(5100) == 5000);
   assert(timers::Apply(state, {timers::Action::StopwatchPause}, 0, 5100));
@@ -85,6 +108,17 @@ int main() {
   assert(store.SaveTimers(state));
   auto loaded = store.LoadTimers();
   assert(loaded.timers.size() == 2 && loaded.timers.front().deadline == 12002);
+  // Backward clock step + Pause survives SQLite SaveTimers/LoadTimers round-trip.
+  {
+    timers::State stepped;
+    assert(timers::Apply(stepped, *timers::Parse(L"timer 60s Safe"), 10000, 10));
+    assert(timers::Apply(stepped, {timers::Action::Pause, stepped.timers.front().id}, 2000, 20));
+    assert(store.SaveTimers(stepped));
+    const auto reloaded = store.LoadTimers();
+    assert(reloaded.timers.size() == 1);
+    assert(reloaded.timers.front().remaining == 60000);
+    assert(store.SaveTimers(state));
+  }
   assert(!loaded.stopwatch.running && loaded.stopwatch.elapsed == 5000);
   assert(timers::Expire(loaded, 50000).size() == 1);
   assert(store.SaveTimers(loaded));
@@ -134,13 +168,13 @@ int main() {
   bool animation = false;
   for (const auto& item : settings.flatItems) {
     for (const auto& descriptor : settings_catalog::Catalog()) {
-      if (item.settingId == descriptor.stableId && descriptor.hit == app::HitType::AnimationLevel) animation = true;
+      if (item.SettingId() == descriptor.stableId && descriptor.hit == app::HitType::AnimationLevel) animation = true;
     }
   }
   assert(animation);
   query.query = L"timer 5m Test";
   const auto timerSearch = search_pipeline::ComputeResults(query);
-  assert(std::any_of(timerSearch.flatItems.begin(), timerSearch.flatItems.end(), [](const auto& item) { return item.timerRequest && item.timerRequest->action == timers::Action::Create; }));
+  assert(std::any_of(timerSearch.flatItems.begin(), timerSearch.flatItems.end(), [](const auto& item) { return item.TimerRequest() && item.TimerRequest()->action == timers::Action::Create; }));
   assert(timers::Items(state, 10000, 10000).size() == state.timers.size() + 2);
   assert(timers::Actions(state, id).size() == 3);
 
@@ -163,7 +197,7 @@ int main() {
       view.query = text;
       std::size_t count = 0;
       for (const auto& item : search_pipeline::ComputeResults(view).flatItems) {
-        if (item.timerRequest && item.timerRequest->id > 0) ++count;
+        if (item.TimerRequest() && item.TimerRequest()->id > 0) ++count;
       }
       return count;
     };
@@ -187,19 +221,18 @@ int main() {
   assert(!search_pipeline::MatchesFeatureQuery(L"an", {L"Animation"}));
   assert(search_pipeline::MatchesFeatureQuery(L"notif", {L"Notifications"}));
   app::DisplayItem clip;
-  clip.isClipboard = true;
-  clip.clipboard = {L"1", L"text", L"preview", 1, true};
+  clip.MutableClipboardPayload().entry = {L"1", L"text", L"preview", 1, true};
   const auto actions = commands::BuildActions(clip, {});
   const auto& unpin = actions[actions.size() - 2];
-  assert(unpin.action == app::ActionKind::UnpinClipboard);
-  assert(std::get<app::ClipboardEntry>(unpin.actionTarget).id == L"1");
-  assert(actions.back().action == app::ActionKind::DeleteClipboard);
-  assert(std::get<app::ClipboardEntry>(actions.back().actionTarget).id == L"1");
+  assert(unpin.ActionKindValue() == app::ActionKind::UnpinClipboard);
+  assert(std::get<app::ClipboardEntry>(unpin.ActionTargetValue()).id == L"1");
+  assert(actions.back().ActionKindValue() == app::ActionKind::DeleteClipboard);
+  assert(std::get<app::ClipboardEntry>(actions.back().ActionTargetValue()).id == L"1");
 
   app::SearchSnapshot snapshot;
   snapshot.pool.push_back(clip);
   const auto small = search::SnapshotBytes(snapshot);
-  snapshot.pool.front().clipboard.text.resize(9 * 1024 * 1024, L'x');
+  snapshot.pool.front().MutableClipboardPayload().entry.text.resize(9 * 1024 * 1024, L'x');
   assert(search::SnapshotBytes(snapshot) > 16 * 1024 * 1024);
   assert(small < 16 * 1024 * 1024);
 

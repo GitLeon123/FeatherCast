@@ -11,6 +11,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -74,10 +75,13 @@ class PhoneStore {
  public:
   static constexpr std::size_t kMaxNotifications = 100;
   static constexpr std::size_t kMaxNotificationIcons = 30;
+  static constexpr std::size_t kMaxPhotos = 120;
   static constexpr std::size_t kMaxPhotoThumbs = 60;
   static constexpr std::size_t kMaxClips = 50;
+  static constexpr std::size_t kMaxClipBytes = 64 * 1024;
   static constexpr std::size_t kMaxSmsThreads = 200;
   static constexpr std::size_t kMaxSmsMessages = 500;
+  static constexpr std::size_t kMaxFiles = 2000;
   // The same phone back within this long of its disconnect is a short drop.
   static constexpr long long kQuietReconnectMs = 2 * 60 * 1000;
   static constexpr std::size_t kMaxAlertedNotifications = 256;
@@ -185,11 +189,14 @@ class PhoneStore {
         notifications_.clear();
         break;
       case EventKind::Clipboard:
-        if (!event.text.empty() &&
-            (clips_.empty() || clips_.front().text != event.text)) {
-          clips_.push_front(StoredClip{++clipSerial_, event.text, nowMs});
-          while (clips_.size() > kMaxClips) clips_.pop_back();
-          changes.clips = true;
+        if (!event.text.empty()) {
+          std::string capped = TruncateUtf8(event.text, kMaxClipBytes);
+          if (!capped.empty() &&
+              (clips_.empty() || clips_.front().text != capped)) {
+            clips_.push_front(StoredClip{++clipSerial_, std::move(capped), nowMs});
+            while (clips_.size() > kMaxClips) clips_.pop_back();
+            changes.clips = true;
+          }
         }
         break;
       case EventKind::PhotoList: {
@@ -200,9 +207,11 @@ class PhoneStore {
         for (std::size_t i = 0; i < photos_.size(); ++i) {
           existingById.emplace(photos_[i].info.id, i);
         }
+        const std::size_t count = std::min(event.photos.size(), kMaxPhotos);
         std::vector<StoredPhoto> next;
-        next.reserve(event.photos.size());
-        for (const auto& info : event.photos) {
+        next.reserve(count);
+        for (std::size_t i = 0; i < count; ++i) {
+          const auto& info = event.photos[i];
           StoredPhoto item;
           item.info = info;
           item.info.thumbJpeg = {};
@@ -286,7 +295,7 @@ class PhoneStore {
         changes.smsThreads = true;
         break;
       case EventKind::SmsMessages:
-        if (event.id == smsThread_) {
+        if (!smsThread_.empty() && event.id == smsThread_) {
           // Keep messages sent from this PC that the phone has not listed yet.
           std::vector<StoredSms> next;
           next.reserve(event.smsMessages.size() + smsMessages_.size());
@@ -315,7 +324,7 @@ class PhoneStore {
         }
         SortThreads();
         changes.smsThreads = true;
-        if (incoming.thread == smsThread_) {
+        if (!smsThread_.empty() && incoming.thread == smsThread_) {
           SmsMessage message;
           message.id = "in:" + std::to_string(incoming.time);
           message.body = incoming.snippet;
@@ -349,6 +358,7 @@ class PhoneStore {
             if (a.directory != b.directory) return a.directory;
             return a.name < b.name;
           });
+          if (files_.size() > kMaxFiles) files_.resize(kMaxFiles);
           filesError_ = event.text;
           filesLoading_ = false;
           changes.files = true;
@@ -379,6 +389,19 @@ class PhoneStore {
     return true;
   }
 
+  void TrimIdleMedia() {
+    for (auto& item : notifications_) item.icon.reset();
+    for (auto& photo : photos_) photo.thumb.reset();
+    mediaArt_.reset();
+    photosFetchedAt_ = 0;
+    notifications_.shrink_to_fit();
+    photos_.shrink_to_fit();
+    clips_.shrink_to_fit();
+    smsThreads_.shrink_to_fit();
+    smsMessages_.shrink_to_fit();
+    files_.shrink_to_fit();
+  }
+
   void Clear() {
     notifications_.clear();
     notifications_.shrink_to_fit();
@@ -390,7 +413,9 @@ class PhoneStore {
     clips_.shrink_to_fit();
     photosFetchedAt_ = 0;
     photosError_.clear();
+    photosError_.shrink_to_fit();
     photosAccess_.clear();
+    photosAccess_.shrink_to_fit();
     media_ = {};
     mediaArt_.reset();
     smsThreads_.clear();
@@ -398,12 +423,15 @@ class PhoneStore {
     smsMessages_.clear();
     smsMessages_.shrink_to_fit();
     smsThread_.clear();
+    smsThread_.shrink_to_fit();
     smsMessagesLoaded_ = false;
     smsFetchedAt_ = 0;
     files_.clear();
     files_.shrink_to_fit();
     filesError_.clear();
+    filesError_.shrink_to_fit();
     downloadingFiles_.clear();
+    downloadingFiles_.items.shrink_to_fit();
     filesLoading_ = false;
     filesPath_ = "/";
     call_ = {};
@@ -435,6 +463,11 @@ class PhoneStore {
     stored.ref = ref;
     stored.pending = true;
     smsMessages_.push_back(std::move(stored));
+    if (smsMessages_.size() > kMaxSmsMessages) {
+      const auto excess = smsMessages_.size() - kMaxSmsMessages;
+      smsMessages_.erase(smsMessages_.begin(),
+                         smsMessages_.begin() + static_cast<std::ptrdiff_t>(excess));
+    }
     for (auto& item : smsThreads_) {
       if (item.thread != smsThread_) continue;
       item.snippet = body;
@@ -532,6 +565,14 @@ class PhoneStore {
     bool empty() const { return items.empty(); }
     void clear() { items.clear(); }
   };
+
+  static std::string TruncateUtf8(std::string text, std::size_t maxBytes) {
+    if (text.size() <= maxBytes) return text;
+    std::size_t cut = maxBytes;
+    while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) --cut;
+    text.resize(cut);
+    return text;
+  }
 
   void SortThreads() {
     std::stable_sort(smsThreads_.begin(), smsThreads_.end(),

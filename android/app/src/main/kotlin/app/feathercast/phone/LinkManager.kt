@@ -5,6 +5,8 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
@@ -60,8 +62,12 @@ import kotlinx.serialization.json.putJsonArray
 import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet4Address
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.SocketTimeoutException
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 enum class LinkStatus { Unpaired, Connecting, Connected, Offline }
 
@@ -101,8 +107,17 @@ class LinkManager(private val context: Context, private val store: LinkStore) {
     private val _sharingRevision = MutableStateFlow(0)
     val sharingRevision: StateFlow<Int> = _sharingRevision.asStateFlow()
 
+    private data class StatusSnapshot(
+        val battery: Int,
+        val charging: Boolean,
+        val name: String,
+        val features: List<String>,
+    )
+
     @Volatile private var session: LinkSession? = null
     @Volatile private var incomingTransfers: IncomingTransfers? = null
+    @Volatile private var lastStatusSnapshot: StatusSnapshot? = null
+    private val cleanedPartials = AtomicBoolean(false)
     private val transferEpoch = java.util.concurrent.atomic.AtomicLong()
     private val transferAcks = java.util.concurrent.ConcurrentHashMap<String, CompletableDeferred<String?>>()
     private val cancelledTransfers = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
@@ -134,6 +149,9 @@ class LinkManager(private val context: Context, private val store: LinkStore) {
     /** Starts the reconnect loop; called by [LinkService]. */
     @Synchronized
     fun start() {
+        if (cleanedPartials.compareAndSet(false, true)) {
+            scope.launch { cleanAbandonedPartials() }
+        }
         if (!LocalNetworkAccess.allowed(context)) {
             _state.update { it.copy(status = LinkStatus.Offline, detail = s(R.string.local_network_detail)) }
             return
@@ -147,6 +165,26 @@ class LinkManager(private val context: Context, private val store: LinkStore) {
             previous?.join()
             runLoop()
         }
+    }
+
+    private fun cleanAbandonedPartials() {
+        if (hasActiveTransfers()) return
+        try {
+            context.cacheDir.listFiles { _, name ->
+                (name.startsWith("fc-send-") || name.startsWith("fc-receive-")) && name.endsWith(".part")
+            }?.forEach { file ->
+                if (System.currentTimeMillis() - file.lastModified() > 60_000L) file.delete()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun hasActiveTransfers(excludingOutgoingId: String? = null): Boolean {
+        val outgoing = synchronized(transferAcks) {
+            if (excludingOutgoingId != null) transferAcks.keys.any { it != excludingOutgoingId }
+            else transferAcks.isNotEmpty()
+        }
+        return outgoing || (incomingTransfers?.activeCount() ?: 0) > 0
     }
 
     @Synchronized
@@ -222,6 +260,11 @@ class LinkManager(private val context: Context, private val store: LinkStore) {
     fun sendAsync(json: String, binary: ByteArray = ByteArray(0)) {
         val active = session ?: return
         scope.launch { sendToSession(active, json, binary) }
+    }
+
+    /** Runs short background work on the link's supervised IO scope. */
+    fun runIo(work: () -> Unit) {
+        scope.launch { work() }
     }
 
     fun sendClipboardText(text: String): Boolean {
@@ -323,7 +366,7 @@ class LinkManager(private val context: Context, private val store: LinkStore) {
                 return@withContext Result.success(name)
             } catch (error: Exception) {
                 if (error is kotlinx.coroutines.CancellationException) throw error
-                _state.update { it.copy(transferStatus = error.message ?: s(R.string.transfer_failed), transferActive = false) }
+                _state.update { it.copy(transferStatus = error.message ?: s(R.string.transfer_failed), transferActive = hasActiveTransfers()) }
                 return@withContext Result.failure(error)
             } finally { staged?.delete() }
         }
@@ -362,6 +405,52 @@ class LinkManager(private val context: Context, private val store: LinkStore) {
 
     // ---- Connection loop ------------------------------------------------------
 
+    @Suppress("DEPRECATION")
+    private fun hasLocalNetworkTransport(): Boolean {
+        val connectivity = context.getSystemService(ConnectivityManager::class.java) ?: return true
+        val active = connectivity.activeNetwork?.let { connectivity.getNetworkCapabilities(it) }
+        if (active != null && (active.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                active.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))) {
+            return true
+        }
+        if (connectivity.allNetworks.any { network ->
+                val caps = connectivity.getNetworkCapabilities(network) ?: return@any false
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+            }) {
+            return true
+        }
+        // Also allow PC connections over this phone's Wi-Fi hotspot or USB/Bluetooth tethering,
+        // without waking up on carrier-NAT cellular interfaces (rmnet*/ccmni*/clat*).
+        return hasLocalTetherInterface()
+    }
+
+    private fun hasLocalTetherInterface(): Boolean = try {
+        val interfaces = NetworkInterface.getNetworkInterfaces() ?: return false
+        while (interfaces.hasMoreElements()) {
+            val iface = interfaces.nextElement()
+            if (!iface.isUp || iface.isLoopback) continue
+            val name = iface.name.orEmpty().lowercase(Locale.ROOT)
+            val isLocalTether = name.startsWith("wlan") || name.startsWith("ap") ||
+                name.startsWith("swlan") || name.startsWith("softap") ||
+                name.startsWith("rndis") || name.startsWith("usb") ||
+                name.startsWith("ncm") || name.startsWith("eth") ||
+                name.startsWith("bt-pan") || name.startsWith("bnep")
+            if (!isLocalTether) continue
+            val addresses = iface.inetAddresses
+            while (addresses.hasMoreElements()) {
+                val addr = addresses.nextElement()
+                if (addr is Inet4Address && !addr.isLoopbackAddress &&
+                    (addr.isSiteLocalAddress || addr.isLinkLocalAddress)) {
+                    return true
+                }
+            }
+        }
+        false
+    } catch (_: Exception) {
+        false
+    }
+
     private suspend fun runLoop() {
         var backoff = 2_000L
         // An address from a beacon is only a candidate until a session authenticates there.
@@ -374,6 +463,22 @@ class LinkManager(private val context: Context, private val store: LinkStore) {
             val pc = store.load() ?: run {
                 _state.value = LinkState()
                 return
+            }
+            if (!hasLocalNetworkTransport()) {
+                // On cellular or offline: sleep with zero sockets and zero MulticastLock until Wi-Fi/Ethernet returns.
+                backoff = 2_000L
+                candidate = null
+                _state.update {
+                    it.copy(
+                        status = LinkStatus.Offline,
+                        pcName = pc.pcName,
+                        host = pc.host,
+                        detail = s(R.string.status_hint_default),
+                        reconnecting = false,
+                    )
+                }
+                wake.receive()
+                continue
             }
             val target = candidate ?: (pc.host to pc.port)
             val fromBeacon = candidate != null
@@ -419,13 +524,29 @@ class LinkManager(private val context: Context, private val store: LinkStore) {
             // A blocking connect outlives cancellation; do not overwrite the state an unpair set.
             currentCoroutineContext().ensureActive()
             _state.update { it.copy(status = LinkStatus.Offline, detail = s(R.string.detail_looking_for, pc.pcName), reconnecting = false) }
-            // Wait for a beacon from the PC, a nudge, or the backoff to pass.
-            val found = withTimeoutOrNull(backoff) { awaitBeaconOrWake(pc.pcId) }
-            if (found != null && found.first.isNotEmpty()) {
-                candidate = found
+            // Listen briefly for a PC beacon (releasing MulticastLock after 5s), then sleep the rest of the backoff.
+            val scanMs = minOf(backoff, BEACON_BURST_MS)
+            val found = withTimeoutOrNull(scanMs) { awaitBeaconOrWake(pc.pcId) }
+            if (found != null) {
+                if (found.first.isNotEmpty()) {
+                    candidate = found
+                } else {
+                    backoff = 2_000L
+                }
                 continue
             }
-            if (found == null) backoff = (backoff * 2).coerceAtMost(30_000L) else backoff = 2_000L
+            val remaining = backoff - scanMs
+            if (remaining > 0L) {
+                val nudged = withTimeoutOrNull(remaining) {
+                    wake.receive()
+                    true
+                } != null
+                if (nudged) {
+                    backoff = 2_000L
+                    continue
+                }
+            }
+            backoff = (backoff * 2).coerceAtMost(MAX_RECONNECT_BACKOFF_MS)
         }
     }
 
@@ -462,12 +583,15 @@ class LinkManager(private val context: Context, private val store: LinkStore) {
             DatagramSocket(null).apply {
                 reuseAddress = true
                 broadcast = true
-                soTimeout = 1_000
+                soTimeout = BEACON_BURST_MS.toInt()
                 bind(InetSocketAddress(BEACON_PORT))
             }
         } catch (_: IOException) {
             lock?.release()
             return null
+        }
+        val onCancel = currentCoroutineContext()[Job]?.invokeOnCompletion {
+            try { socket.close() } catch (_: Exception) { }
         }
         try {
             val buffer = ByteArray(256)
@@ -488,6 +612,7 @@ class LinkManager(private val context: Context, private val store: LinkStore) {
         } catch (_: IOException) {
             return null
         } finally {
+            onCancel?.dispose()
             socket.close()
             lock?.release()
         }
@@ -502,17 +627,26 @@ class LinkManager(private val context: Context, private val store: LinkStore) {
         _state.update {
             it.copy(status = LinkStatus.Connected, pcName = active.pcName.ifEmpty { it.pcName }, host = active.host, detail = "", reconnecting = false)
         }
-        sendStatus()
+        lastStatusSnapshot = null
+        sendStatus(active, force = true)
         NotifyListener.sendSnapshot()
         MediaWatcher.sendSnapshot()
         CallWatcher.sendSnapshot()
         send(message("clipboard.history.request"))
         val pinger = launch {
+            var nextWait = PING_INTERVAL_MS
             while (isActive) {
-                delay(PING_INTERVAL_MS)
+                delay(nextWait)
                 if (!LocalNetworkAccess.allowed(context)) { active.close(); break }
-                if (!send(message("ping"))) break
-                sendStatus()
+                val idle = active.idleSinceReceiveMillis()
+                if (idle >= PING_INTERVAL_MS - 1_000L) {
+                    if (!sendToSession(active, message("ping"))) break
+                    sendStatus(active, force = false)
+                    nextWait = PING_INTERVAL_MS
+                } else {
+                    sendStatus(active, force = false)
+                    nextWait = (PING_INTERVAL_MS - idle).coerceAtLeast(1_000L)
+                }
             }
         }
         try {
@@ -533,20 +667,30 @@ class LinkManager(private val context: Context, private val store: LinkStore) {
             active.close()
             incoming.close()
             if (incomingTransfers === incoming) incomingTransfers = null
+            lastStatusSnapshot = null
             transferEpoch.incrementAndGet()
-            transferAcks.values.forEach { it.complete(s(R.string.transfer_lost)) }
+            synchronized(transferAcks) {
+                transferAcks.values.forEach { it.complete(s(R.string.transfer_lost)) }
+            }
             _state.update { it.copy(transferStatus = "", transferActive = false) }
+            MediaWatcher.stop()
             Ringer.stop(context)
             ScreenBridge.disconnected(context, active)
         }
     }
 
-    private fun sendStatus() {
+    private fun sendStatus(active: LinkSession? = session, force: Boolean = false) {
+        val target = active ?: return
         val battery = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         val level = battery?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
         val scale = battery?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+        val pct = if (level < 0 || scale <= 0) -1 else level * 100 / scale
         val plugged = (battery?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0) != 0
-        send(PhoneMessages.status(if (level < 0 || scale <= 0) -1 else level * 100 / scale, plugged, deviceName, features()))
+        val snapshot = StatusSnapshot(pct, plugged, deviceName, features())
+        if (!force && snapshot == lastStatusSnapshot) return
+        if (sendToSession(target, PhoneMessages.status(snapshot.battery, snapshot.charging, snapshot.name, snapshot.features))) {
+            lastStatusSnapshot = snapshot
+        }
     }
 
     // ---- Incoming -------------------------------------------------------------
@@ -567,12 +711,19 @@ class LinkManager(private val context: Context, private val store: LinkStore) {
             return
         }
         if (type == "file.cancel") {
-            if (transferId.isEmpty()) transferEpoch.incrementAndGet()
-            else if (transferAcks.containsKey(transferId)) cancelledTransfers.add(transferId)
+            if (transferId.isEmpty()) {
+                transferEpoch.incrementAndGet()
+                synchronized(transferAcks) {
+                    transferAcks.values.forEach { it.complete(s(R.string.transfer_cancelled)) }
+                }
+            } else {
+                synchronized(transferAcks) {
+                    if (transferAcks.containsKey(transferId)) cancelledTransfers.add(transferId)
+                    transferAcks[transferId]?.complete(s(R.string.transfer_cancelled))
+                }
+            }
             incoming.cancel(transferId)
-            if (transferId.isEmpty()) transferAcks.values.forEach { it.complete(s(R.string.transfer_cancelled)) }
-            else transferAcks[transferId]?.complete(s(R.string.transfer_cancelled))
-            _state.update { it.copy(transferStatus = s(R.string.transfer_cancelled), transferActive = false) }
+            _state.update { it.copy(transferStatus = s(R.string.transfer_cancelled), transferActive = hasActiveTransfers()) }
             return
         }
         if (type == "file.begin" || type == "file.chunk" || type == "file.end") {
@@ -596,9 +747,42 @@ class LinkManager(private val context: Context, private val store: LinkStore) {
                             _state.update { it.copy(transferStatus = s(R.string.transfer_receiving_percent, start.name, percent), transferActive = true) }
                         }
                         else -> {
-                            val start = incoming.finish(transferId)
-                            sendToSession(active, PhoneMessages.fileReceived(transferId, start.name, true, ""))
-                            _state.update { it.copy(transferStatus = s(R.string.transfer_saved_here, start.name), transferActive = false) }
+                            if (Build.VERSION.SDK_INT >= 29) {
+                                // API 29+ flips IS_PENDING=0 in O(1); no file copy.
+                                val start = incoming.finish(transferId)
+                                sendToSession(active, PhoneMessages.fileReceived(transferId, start.name, true, ""))
+                                _state.update {
+                                    it.copy(
+                                        transferStatus = s(R.string.transfer_saved_here, start.name),
+                                        transferActive = hasActiveTransfers(),
+                                    )
+                                }
+                            } else {
+                                // API 26-28 copies temp file into Downloads; offload so the receive loop stays live.
+                                scope.launch(Dispatchers.IO + bulkJobs) {
+                                    try {
+                                        val start = incoming.finish(transferId)
+                                        sendToSession(active, PhoneMessages.fileReceived(transferId, start.name, true, ""))
+                                        _state.update {
+                                            it.copy(
+                                                transferStatus = s(R.string.transfer_saved_here, start.name),
+                                                transferActive = hasActiveTransfers(),
+                                            )
+                                        }
+                                    } catch (error: Exception) {
+                                        incoming.cancel(transferId)
+                                        if (error is CancellationException) throw error
+                                        sendToSession(active, PhoneMessages.fileReceived(transferId, "", false, error.message.orEmpty()))
+                                        sendToSession(active, message("file.cancel") { put("id", transferId) })
+                                        _state.update {
+                                            it.copy(
+                                                transferStatus = error.message ?: s(R.string.transfer_failed),
+                                                transferActive = hasActiveTransfers(),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -607,7 +791,7 @@ class LinkManager(private val context: Context, private val store: LinkStore) {
                 if (error is kotlinx.coroutines.CancellationException) throw error
                 sendToSession(active, PhoneMessages.fileReceived(transferId, "", false, error.message.orEmpty()))
                 sendToSession(active, message("file.cancel") { put("id", transferId) })
-                _state.update { it.copy(transferStatus = error.message ?: s(R.string.transfer_failed), transferActive = false) }
+                _state.update { it.copy(transferStatus = error.message ?: s(R.string.transfer_failed), transferActive = hasActiveTransfers()) }
             }
             return
         }
@@ -616,7 +800,13 @@ class LinkManager(private val context: Context, private val store: LinkStore) {
             is PcMessage.ClipboardHistory -> onPcHistory(msg.items)
             is PcMessage.PhotosRequest -> if (store.sendPhotos) inBackground { sendPhotoList(active, msg.limit) }
             is PcMessage.PhotoRequest -> if (store.sendPhotos) {
-                inBackground { sendFullPhoto(active, msg.id) }
+                if (active.fileStreamSupported) {
+                    scope.launch(outgoingStreams + bulkJobs) {
+                        if (session === active) sendFullPhotoStream(active, msg.id)
+                    }
+                } else {
+                    inBackground { sendFullPhoto(active, msg.id) }
+                }
             } else {
                 sendPhotoError(active, msg.id, "Allow sending photos in FeatherCast on your phone.")
             }
@@ -642,12 +832,17 @@ class LinkManager(private val context: Context, private val store: LinkStore) {
             is PcMessage.FileRequest -> if (active.fileStreamSupported) {
                 scope.launch(outgoingStreams + bulkJobs) {
                     if (session !== active) return@launch
+                    var streamBegan = false
                     try {
                         val file = StorageBridge.streamFile(msg.path) ?: throw IOException(s(R.string.storage_unavailable))
-                        file.inputStream().use { sendStream(active, file.name, file.length(), "storage", msg.path, it) }
+                        file.inputStream().use {
+                            sendStream(active, file.name, file.length(), "storage", msg.path, it) { streamBegan = true }
+                        }
                     } catch (error: Exception) {
                         if (error is kotlinx.coroutines.CancellationException) throw error
-                        sendToSession(active, PhoneMessages.fileData(msg.path, "", error.message ?: s(R.string.file_could_not_read_generic)))
+                        if (!streamBegan) {
+                            sendToSession(active, PhoneMessages.fileData(msg.path, "", error.message ?: s(R.string.file_could_not_read_generic)))
+                        }
                     }
                 }
             } else inBackground { StorageBridge.read(msg.path).let { (json, bytes) -> sendToSession(active, json, bytes) } }
@@ -658,8 +853,15 @@ class LinkManager(private val context: Context, private val store: LinkStore) {
         }
     }
 
-    private suspend fun sendStream(active: LinkSession, name: String, size: Long,
-                                   purpose: String, reference: String, input: java.io.InputStream) {
+    private suspend fun sendStream(
+        active: LinkSession,
+        name: String,
+        size: Long,
+        purpose: String,
+        reference: String,
+        input: java.io.InputStream,
+        onBegin: () -> Unit = {},
+    ) {
         if (size !in 0..MAX_STREAM_BYTES) throw IOException(s(R.string.file_too_big_stream))
         val id = java.util.UUID.randomUUID().toString()
         val epoch = transferEpoch.get()
@@ -673,8 +875,11 @@ class LinkManager(private val context: Context, private val store: LinkStore) {
                 throw IOException(s(R.string.transfer_cancelled_or_lost))
             }
         }
+        var began = false
         try {
             sendChecked(FileStart(id, name, size, purpose, reference).message())
+            began = true
+            onBegin()
             val buffer = ByteArray(FILE_CHUNK_BYTES)
             var offset = 0L
             var lastPercent = -1L
@@ -697,16 +902,21 @@ class LinkManager(private val context: Context, private val store: LinkStore) {
             val result = withTimeoutOrNull(30_000) { acknowledgment.await() to true }
                 ?: throw IOException(s(R.string.transfer_pc_not_confirmed))
             result.first?.let { throw IOException(it) }
-            _state.update { it.copy(transferStatus = s(R.string.transfer_saved_on_pc, name), transferActive = false) }
+            _state.update { it.copy(transferStatus = s(R.string.transfer_saved_on_pc, name), transferActive = hasActiveTransfers(excludingOutgoingId = id)) }
         } catch (error: CancellationException) {
             // The link or the user ended the transfer; that is not a failure to show.
-            _state.update { it.copy(transferActive = false) }
+            _state.update { it.copy(transferActive = hasActiveTransfers(excludingOutgoingId = id)) }
             throw error
         } catch (error: Exception) {
-            sendToSession(active, message("file.cancel") { put("id", id) })
-            _state.update { it.copy(transferStatus = error.message ?: s(R.string.transfer_failed), transferActive = false) }
+            if (began) sendToSession(active, message("file.cancel") { put("id", id) })
+            _state.update { it.copy(transferStatus = error.message ?: s(R.string.transfer_failed), transferActive = hasActiveTransfers(excludingOutgoingId = id)) }
             throw error
-        } finally { transferAcks.remove(id); cancelledTransfers.remove(id) }
+        } finally {
+            synchronized(transferAcks) {
+                transferAcks.remove(id)
+                cancelledTransfers.remove(id)
+            }
+        }
     }
 
     fun cancelTransfers() {
@@ -748,8 +958,10 @@ class LinkManager(private val context: Context, private val store: LinkStore) {
     /** Resends status (e.g. after a switch changed) so the PC updates its actions. */
     fun refreshStatus() {
         _sharingRevision.update { it + 1 }
-        scope.launch { if (session != null) sendStatus() }
-        MediaWatcher.start(context)
+        if (session != null) {
+            scope.launch { sendStatus() }
+            MediaWatcher.start(context)
+        }
     }
 
     private fun onPcClipboard(text: String, time: Long) {
@@ -800,6 +1012,33 @@ class LinkManager(private val context: Context, private val store: LinkStore) {
         }
     }
 
+    private suspend fun sendFullPhotoStream(active: LinkSession, id: String) {
+        val photo = id.toLongOrNull()?.let { PhotoSource.find(context, it) }
+            ?: return sendPhotoError(active, id, "The photo is no longer on your phone.")
+        val size = if (photo.size > 0L) photo.size else try {
+            context.contentResolver.openAssetFileDescriptor(photo.uri, "r")?.use { it.length } ?: -1L
+        } catch (_: Exception) {
+            -1L
+        }
+        if (size < 0L) {
+            sendFullPhoto(active, id)
+            return
+        }
+        var streamBegan = false
+        try {
+            val input = context.contentResolver.openInputStream(photo.uri)
+                ?: throw IOException("The photo could not be read.")
+            input.use {
+                sendStream(active, photo.name, size, "photo", id, it) { streamBegan = true }
+            }
+        } catch (error: Exception) {
+            if (error is CancellationException) throw error
+            if (!streamBegan) {
+                sendPhotoError(active, id, error.message ?: "The photo could not be read.")
+            }
+        }
+    }
+
     private fun sendFullPhoto(active: LinkSession, id: String) {
         val photo = id.toLongOrNull()?.let { PhotoSource.find(context, it) }
             ?: return sendPhotoError(active, id, "The photo is no longer on your phone.")
@@ -817,8 +1056,10 @@ class LinkManager(private val context: Context, private val store: LinkStore) {
     }
 
     companion object {
-        const val PING_INTERVAL_MS = 20_000L
-        const val READ_TIMEOUT_MS = 60_000
+        const val PING_INTERVAL_MS = 45_000L
+        const val READ_TIMEOUT_MS = 90_000
+        private const val BEACON_BURST_MS = 5_000L
+        private const val MAX_RECONNECT_BACKOFF_MS = 300_000L
         const val MAX_CLIPS = 30
         val MAX_SEND_BYTES = (MAX_FRAME_BYTES - 1024 * 1024).toLong().coerceAtMost(40L * 1024 * 1024)
 

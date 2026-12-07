@@ -20,6 +20,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -118,25 +119,30 @@ int main() {
   {
     auto snapshot = std::make_shared<feathercast::app::SearchSnapshot>();
     feathercast::app::DisplayItem app;
-    app.app.id = L"app:common";
-    app.app.name = L"Common App";
-    app.app.source = L"shortcut";
+    {
+      auto& entry = app.MutableApp();
+      entry.id = L"app:common";
+      entry.name = L"Common App";
+      entry.source = L"shortcut";
+    }
     feathercast::core::SearchItem appSearch;
-    appSearch.id = app.app.id;
-    appSearch.name = app.app.name;
+    appSearch.id = app.App().id;
+    appSearch.name = app.App().name;
     appSearch.kind = L"app";
-    appSearch.source = app.app.source;
+    appSearch.source = app.App().source;
     snapshot->pool.push_back(app);
     snapshot->searchItems.push_back(
         feathercast::core::PrepareSearchItem(appSearch));
 
     feathercast::app::DisplayItem command;
-    command.isCommand = true;
-    command.command = feathercast::app::CommandKind::Settings;
-    command.commandName = L"Common Command";
+    {
+      auto& cmd = command.MutableCommand();
+      cmd.command = feathercast::app::CommandKind::Settings;
+      cmd.name = L"Common Command";
+    }
     feathercast::core::SearchItem commandSearch;
     commandSearch.id = L"command:common";
-    commandSearch.name = command.commandName;
+    commandSearch.name = command.CommandName();
     commandSearch.kind = L"command";
     commandSearch.source = L"command";
     snapshot->pool.push_back(command);
@@ -151,11 +157,11 @@ int main() {
     request.scope = scope::Scope::Apps;
     auto scopedResults = feathercast::search_pipeline::ComputeResults(request);
     assert(scopedResults.flatItems.size() == 1);
-    assert(scopedResults.flatItems.front().app.id == app.app.id);
+    assert(scopedResults.flatItems.front().App().id == app.App().id);
     request.scope = scope::Scope::Commands;
     scopedResults = feathercast::search_pipeline::ComputeResults(request);
     assert(scopedResults.flatItems.size() == 1);
-    assert(scopedResults.flatItems.front().isCommand);
+    assert(scopedResults.flatItems.front().IsCommand());
 
     request.scope = scope::Scope::All;
     request.query = L"@";
@@ -163,7 +169,7 @@ int main() {
     assert(scopedResults.sections.size() == 1);
     assert(scopedResults.sections.front().title == L"Search scopes");
     assert(scopedResults.flatItems.size() == 6);
-    assert(scopedResults.flatItems.back().isSectionExpander);
+    assert(scopedResults.flatItems.back().IsSectionExpander());
   }
 
   wchar_t temporary[MAX_PATH]{};
@@ -823,9 +829,9 @@ int main() {
     assert(results.sections[0].title == L"Names & paths");
     assert(results.sections[1].title == L"Content matches");
     assert(results.flatItems.size() == 2);
-    assert(!results.flatItems[0].app.fileContentMatch);
-    assert(results.flatItems[1].app.fileContentMatch);
-    assert(results.flatItems[0].app.path != results.flatItems[1].app.path);
+    assert(!results.flatItems[0].App().fileContentMatch);
+    assert(results.flatItems[1].App().fileContentMatch);
+    assert(results.flatItems[0].App().path != results.flatItems[1].App().path);
   }
 
   {
@@ -884,17 +890,17 @@ int main() {
     assert(query(51, L"sharedterm", -10).flatItems.empty());
     const auto capped = query(52, L"sharedterm", 1);
     assert(capped.sections.size() == 1 && capped.flatItems.size() == 1);
-    assert(!capped.flatItems.front().app.fileContentMatch);
+    assert(!capped.flatItems.front().App().fileContentMatch);
     assert(query(53, L"sharedterm", 20).flatItems.size() == 2);
     // Rebinding a cached statement must not reuse a previous term, and an
     // empty query must keep the newest-first metadata view without FTS.
     const auto orphan = query(54, L"orphan", 20);
     assert(orphan.sections.size() == 1 && orphan.flatItems.size() == 1);
-    assert(orphan.flatItems.front().app.fileContentMatch);
-    assert(orphan.flatItems.front().app.path == contentOnly.wstring());
+    assert(orphan.flatItems.front().App().fileContentMatch);
+    assert(orphan.flatItems.front().App().path == contentOnly.wstring());
     const auto empty = query(55, L"  ", 1);
     assert(empty.sections.front().title == L"Recently modified");
-    assert(empty.flatItems.front().app.path == metadataMatch.wstring());
+    assert(empty.flatItems.front().App().path == metadataMatch.wstring());
     service.Invalidate(56);
     assert(query(57, L"sharedterm", 20).flatItems.size() == 2);
     service.Stop();
@@ -913,6 +919,198 @@ int main() {
     assert(Scalar(database, "SELECT count(*) FROM file_index;") == 0);
     assert(Scalar(database, "SELECT count(*) FROM file_content_fts;") == 0);
     sqlite3_close(database);
+  }
+
+  {
+    // FileSearchService::Invalidate must not drop pending storage projections,
+    // and UpdateFilesAsync({}) clears synchronously without blocking/spawning.
+    std::mutex mutex;
+    std::condition_variable ready;
+    std::uint64_t projectedGeneration = 0;
+    std::size_t projectedCount = 0;
+    feathercast::app::ResultsCollection queryResult;
+    feathercast::files::FileSearchService service(
+        databasePath,
+        [&](feathercast::app::ResultsCollection value) {
+          {
+            std::lock_guard lock(mutex);
+            queryResult = std::move(value);
+          }
+          ready.notify_all();
+        },
+        {},
+        [&](feathercast::files::PreparedFileIndex value) {
+          {
+            std::lock_guard lock(mutex);
+            projectedGeneration = value.generation;
+            projectedCount = value.files ? value.files->size() : 0;
+          }
+          ready.notify_all();
+        });
+    service.Start(std::chrono::milliseconds(50));
+    assert(service.UpdateStorageFilesAsync(
+        {Entry(root / L"survives-invalidate.txt", L"body", 50, 50)}, 70));
+    service.Invalidate(999);
+    {
+      std::unique_lock lock(mutex);
+      assert(ready.wait_for(lock, std::chrono::seconds(3), [&] {
+        return projectedGeneration == 70 && projectedCount == 1;
+      }));
+    }
+    // Wait for short idle exit so worker self-detaches, then clear
+    // synchronously with UpdateFilesAsync({}).
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    assert(service.UpdateFilesAsync({}, 71));
+    assert(service.Query({1000, L"", 20, false}));
+    {
+      std::unique_lock lock(mutex);
+      assert(ready.wait_for(lock, std::chrono::seconds(3), [&] {
+        return queryResult.generation == 1000;
+      }));
+      assert(queryResult.flatItems.empty());
+    }
+    service.Stop();
+  }
+
+  {
+    // FileIndexService caps newly decoded contentText per batch and finishes
+    // remaining files across continuation batches, and reloads dropped
+    // content records from SQLite after idle timeout.
+    const auto batchRoot = root / L"batch-root";
+    std::filesystem::create_directories(batchRoot, error);
+    assert(!error);
+    const std::string payload(40, 'z');
+    const auto fileA = batchRoot / L"a.txt";
+    const auto fileB = batchRoot / L"b.txt";
+    const auto fileC = batchRoot / L"c.txt";
+    WriteBytes(fileA, {payload.begin(), payload.end()});
+    WriteBytes(fileB, {payload.begin(), payload.end()});
+    WriteBytes(fileC, {payload.begin(), payload.end()});
+
+    const auto batchDb = root / L"batch-reload.db";
+    std::mutex mutex;
+    std::condition_variable ready;
+    std::size_t batches = 0;
+    std::size_t maxBatchContentChars = 0;
+    feathercast::files::IndexStatus latest;
+    feathercast::files::FileIndexService index(
+        [&](feathercast::files::IndexStatus status) {
+          std::size_t chars = 0;
+          for (const auto& entry : status.entries) {
+            chars += entry.contentText.size();
+          }
+          {
+            std::lock_guard lock(mutex);
+            ++batches;
+            maxBatchContentChars = std::max(maxBatchContentChars, chars);
+            latest = std::move(status);
+          }
+          ready.notify_all();
+        },
+        {}, batchDb);
+    index.Start(std::chrono::milliseconds(80));
+    // Cap each scan pass to 50 chars so the three 40-byte files span multiple
+    // batches rather than holding all content in RAM at once.
+    assert(index.Reconfigure({80, {batchRoot.wstring()}, 100, true, {}, 50}));
+    std::vector<feathercast::storage::FileIndexEntry> persisted;
+    {
+      std::unique_lock lock(mutex);
+      assert(ready.wait_for(lock, std::chrono::seconds(5), [&] {
+        return latest.generation == 80 && latest.indexedContentFiles == 3;
+      }));
+      assert(batches >= 2);
+      assert(maxBatchContentChars <= 50);
+      persisted = latest.entries;
+    }
+
+    // Persist the indexed files to SQLite, let the worker idle out (dropping
+    // in-memory contentRecords_), then add a file and confirm untouched files
+    // reload from SQLite as contentUnchanged.
+    {
+      feathercast::storage::Storage db;
+      assert(db.Open(batchDb));
+      for (auto& entry : persisted) {
+        entry.contentUnchanged = false;
+        entry.contentText = L"persisted";
+      }
+      assert(db.UpdateFileIndex(persisted));
+      db.Close();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const auto fileD = batchRoot / L"d.txt";
+    WriteBytes(fileD, {'n', 'e', 'w'});
+    {
+      std::unique_lock lock(mutex);
+      assert(ready.wait_for(lock, std::chrono::seconds(5), [&] {
+        return std::any_of(
+            latest.entries.begin(), latest.entries.end(),
+            [&](const auto& entry) {
+              return std::filesystem::path(entry.path) == fileD;
+            });
+      }));
+      const auto itA = std::find_if(
+          latest.entries.begin(), latest.entries.end(),
+          [&](const auto& entry) {
+            return std::filesystem::path(entry.path) == fileA;
+          });
+      assert(itA != latest.entries.end());
+      assert(itA->contentUnchanged && itA->contentText.empty());
+    }
+    index.Stop();
+  }
+
+  {
+    // PreviewService::Excerpt does case-insensitive matching without splitting
+    // UTF-16 surrogate pairs, and idles/restarts cleanly without MTA COM init.
+    const auto surrogatePath = root / L"surrogate-preview.txt";
+    std::vector<unsigned char> bytes;
+    bytes.reserve(20000);
+    // Place a 4-byte UTF-8 emoji (2 UTF-16 code units: D83D DE00) so it
+    // straddles the 8192-wchar excerpt boundary (at wchar index 8191..8192).
+    bytes.insert(bytes.end(), 8191, 'a');
+    bytes.insert(bytes.end(), {0xF0, 0x9F, 0x98, 0x80});
+    const std::string tail = "NEEDLE";
+    bytes.insert(bytes.end(), 4000, 'b');
+    bytes.insert(bytes.end(), tail.begin(), tail.end());
+    bytes.insert(bytes.end(), 4000, 'c');
+    WriteBytes(surrogatePath, bytes);
+
+    std::mutex mutex;
+    std::condition_variable ready;
+    feathercast::preview::Result received;
+    feathercast::preview::PreviewService preview(
+        [&](feathercast::preview::Result value) {
+          {
+            std::lock_guard lock(mutex);
+            received = std::move(value);
+          }
+          ready.notify_all();
+        });
+    preview.Start(std::chrono::milliseconds(50));
+    assert(preview.Load({90, surrogatePath, L""}));
+    {
+      std::unique_lock lock(mutex);
+      assert(ready.wait_for(lock, std::chrono::seconds(3),
+                            [&] { return received.generation == 90; }));
+      assert(received.kind == feathercast::preview::Kind::Text);
+      assert(received.text.size() <= 16 * 1024 / sizeof(wchar_t));
+      assert(!received.text.empty());
+      assert(!IS_HIGH_SURROGATE(received.text.back()));
+      assert(!IS_LOW_SURROGATE(received.text.front()));
+    }
+    // Wait for worker idle self-detach, then issue a case-insensitive query.
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    assert(preview.Load({91, surrogatePath, L"needle"}));
+    {
+      std::unique_lock lock(mutex);
+      assert(ready.wait_for(lock, std::chrono::seconds(3),
+                            [&] { return received.generation == 91; }));
+      assert(received.kind == feathercast::preview::Kind::Text);
+      assert(received.text.find(L"NEEDLE") != std::wstring::npos);
+      assert(!IS_HIGH_SURROGATE(received.text.back()));
+      assert(!IS_LOW_SURROGATE(received.text.front()));
+    }
+    preview.Stop();
   }
 
   std::filesystem::remove_all(root, error);

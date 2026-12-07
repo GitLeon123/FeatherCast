@@ -78,10 +78,22 @@ std::wstring ExecutableFromCommand(std::wstring value) {
     return close == std::wstring::npos ? std::wstring{}
                                        : value.substr(1, close - 1);
   }
-  const auto comma = value.find(L',');
+  const std::wstring lower = core::Lower(value);
+  std::size_t searchEnd = lower.size();
+  while (searchEnd >= 4) {
+    const auto exe = lower.rfind(L".exe", searchEnd - 1);
+    if (exe == std::wstring::npos) break;
+    const auto after = exe + 4;
+    if (after == value.size() || value[after] == L',' ||
+        std::iswspace(value[after]) != 0) {
+      value.resize(after);
+      return core::Trim(value);
+    }
+    if (exe == 0) break;
+    searchEnd = exe;
+  }
+  const auto comma = value.rfind(L',');
   if (comma != std::wstring::npos) value.resize(comma);
-  const auto exe = core::Lower(value).find(L".exe");
-  if (exe != std::wstring::npos) value.resize(exe + 4);
   return core::Trim(value);
 }
 
@@ -93,8 +105,19 @@ std::wstring ArgumentsFromCommand(std::wstring value) {
     end = value.find(L'"', 1);
     if (end != std::wstring::npos) ++end;
   } else {
-    const auto exe = core::Lower(value).find(L".exe");
-    if (exe != std::wstring::npos) end = exe + 4;
+    const std::wstring lower = core::Lower(value);
+    std::size_t searchEnd = lower.size();
+    while (searchEnd >= 4) {
+      const auto exe = lower.rfind(L".exe", searchEnd - 1);
+      if (exe == std::wstring::npos) break;
+      const auto after = exe + 4;
+      if (after == value.size() || std::iswspace(value[after]) != 0) {
+        end = after;
+        break;
+      }
+      if (exe == 0) break;
+      searchEnd = exe;
+    }
   }
   return end == std::wstring::npos ? std::wstring{}
                                    : core::Trim(value.substr(end));
@@ -154,38 +177,85 @@ std::wstring UnescapeVdf(std::wstring_view raw) {
   std::wstring out;
   out.reserve(raw.size());
   for (std::size_t i = 0; i < raw.size(); ++i) {
-    if (raw[i] == L'\\' && i + 1 < raw.size() && raw[i + 1] == L'\\') {
-      out.push_back(L'\\');
-      ++i;
-    } else {
-      out.push_back(raw[i]);
+    if (raw[i] == L'\\' && i + 1 < raw.size()) {
+      const wchar_t next = raw[i + 1];
+      if (next == L'\\' || next == L'"') {
+        out.push_back(next);
+        ++i;
+        continue;
+      }
     }
+    out.push_back(raw[i]);
   }
   return out;
+}
+
+void SkipVdfTrivia(std::wstring_view text, std::size_t& pos) {
+  while (pos < text.size()) {
+    if (std::iswspace(text[pos]) != 0) {
+      ++pos;
+    } else if (pos + 1 < text.size() && text[pos] == L'/' &&
+               text[pos + 1] == L'/') {
+      pos += 2;
+      while (pos < text.size() && text[pos] != L'\n' && text[pos] != L'\r') {
+        ++pos;
+      }
+    } else {
+      break;
+    }
+  }
+}
+
+bool ReadVdfQuoted(std::wstring_view text, std::size_t& pos,
+                   std::wstring_view& rawOut) {
+  if (pos >= text.size() || text[pos] != L'"') return false;
+  const std::size_t start = ++pos;
+  while (pos < text.size()) {
+    if (text[pos] == L'\\' && pos + 1 < text.size()) {
+      pos += 2;
+      continue;
+    }
+    if (text[pos] == L'"') {
+      rawOut = text.substr(start, pos - start);
+      ++pos;
+      return true;
+    }
+    ++pos;
+  }
+  return false;
 }
 
 bool FindNextVdfPair(std::wstring_view text, std::wstring_view key,
                      std::size_t& cursor, std::wstring& valueOut) {
   while (cursor < text.size()) {
-    const std::size_t openKey = text.find(L'"', cursor);
-    if (openKey == std::wstring_view::npos) return false;
-    const std::size_t keyStart = openKey + 1;
-    if (keyStart + key.size() >= text.size()) return false;
-    if (text[keyStart + key.size()] == L'"' &&
-        EqualsInsensitive(text.substr(keyStart, key.size()), key)) {
-      std::size_t pos = keyStart + key.size() + 1;
-      while (pos < text.size() && std::iswspace(text[pos]) != 0) ++pos;
-      if (pos < text.size() && text[pos] == L'"') {
-        const std::size_t valStart = pos + 1;
-        const std::size_t valEnd = text.find(L'"', valStart);
-        if (valEnd != std::wstring_view::npos) {
-          valueOut = UnescapeVdf(text.substr(valStart, valEnd - valStart));
-          cursor = valEnd + 1;
-          return true;
-        }
+    SkipVdfTrivia(text, cursor);
+    if (cursor >= text.size()) return false;
+    if (text[cursor] == L'{' || text[cursor] == L'}') {
+      ++cursor;
+      continue;
+    }
+    std::wstring_view keyRaw;
+    if (!ReadVdfQuoted(text, cursor, keyRaw)) {
+      while (cursor < text.size() && std::iswspace(text[cursor]) == 0 &&
+             text[cursor] != L'"' && text[cursor] != L'{' &&
+             text[cursor] != L'}') {
+        ++cursor;
+      }
+      continue;
+    }
+    SkipVdfTrivia(text, cursor);
+    if (cursor < text.size() && text[cursor] == L'{') {
+      ++cursor;
+      continue;
+    }
+    std::wstring_view valueRaw;
+    if (cursor < text.size() && text[cursor] == L'"' &&
+        ReadVdfQuoted(text, cursor, valueRaw)) {
+      if (EqualsInsensitive(keyRaw, key)) {
+        valueOut = UnescapeVdf(valueRaw);
+        return true;
       }
     }
-    cursor = openKey + 1;
   }
   return false;
 }
@@ -649,10 +719,28 @@ void DiscoverBattleNet(const DiscoverySources& sources,
       if (field.number == 1) uid = ProtoString(field.bytes);
       if (field.number == 2) productCode = ProtoString(field.bytes);
       if (field.number == 3) {
-        const fs::path directPath(ProtoString(field.bytes));
-        if (IsDirectory(directPath)) installDir = directPath;
-        for (const auto& nested : LengthFields(field.bytes)) {
-          if (nested.number == 1) installDir = ProtoString(nested.bytes);
+        const bool looksTextPath =
+            !field.bytes.empty() &&
+            std::none_of(field.bytes.begin(), field.bytes.end(),
+                         [](unsigned char byte) { return byte < 0x20; });
+        bool resolvedDirect = false;
+        if (looksTextPath) {
+          const fs::path directPath(ProtoString(field.bytes));
+          if (IsDirectory(directPath)) {
+            installDir = directPath;
+            resolvedDirect = true;
+          }
+        }
+        if (!resolvedDirect) {
+          for (const auto& nested : LengthFields(field.bytes)) {
+            if (nested.number == 1) {
+              const fs::path nestedPath(ProtoString(nested.bytes));
+              if (IsDirectory(nestedPath)) {
+                installDir = nestedPath;
+                break;
+              }
+            }
+          }
         }
       }
     }
@@ -742,12 +830,22 @@ void DiscoverXbox(const DiscoverySources& sources,
       }
       const std::wstring lowerIdentity = core::Lower(identity);
       const std::wstring lowerName = core::Lower(name);
+      const auto matchesAumidIdentity = [](std::wstring_view lowerAumid,
+                                           std::wstring_view lowerId) {
+        if (lowerAumid.size() < lowerId.size() ||
+            !lowerAumid.starts_with(lowerId)) {
+          return false;
+        }
+        if (lowerAumid.size() == lowerId.size()) return true;
+        const wchar_t boundary = lowerAumid[lowerId.size()];
+        return boundary == L'_' || boundary == L'!';
+      };
       const auto shell = std::find_if(shellApps.begin(), shellApps.end(),
                                       [&](const AppEntry& app) {
         if (app.appUserModelId.empty()) return false;
         return core::Lower(app.name) == lowerName ||
-               core::Lower(app.appUserModelId).find(lowerIdentity) !=
-                   std::wstring::npos;
+               matchesAumidIdentity(core::Lower(app.appUserModelId),
+                                    lowerIdentity);
       });
       if (shell == shellApps.end() ||
           !matchedAumids.insert(core::Lower(shell->appUserModelId)).second) {
@@ -842,13 +940,25 @@ void ReadUninstallView(HKEY root, REGSAM view,
       RegCloseKey(child);
       continue;
     }
+    std::wstring publisher = ReadRegistryString(child, L"Publisher");
+    std::wstring uninstallString = ReadRegistryString(child, L"UninstallString");
+    const bool relevant =
+        EqualsInsensitive(publisher, L"gog.com") ||
+        ContainsInsensitive(publisher, L"electronic arts") ||
+        ContainsInsensitive(uninstallString, L"battle.net") ||
+        EqualsInsensitive(displayName, L"battle.net") ||
+        EqualsInsensitive(displayName, L"gog galaxy");
+    if (!relevant) {
+      RegCloseKey(child);
+      continue;
+    }
     UninstallRecord record;
     record.registryKeyName.assign(name.data(), length);
     record.displayName = std::move(displayName);
-    record.publisher = ReadRegistryString(child, L"Publisher");
+    record.publisher = std::move(publisher);
     record.installLocation = ReadRegistryString(child, L"InstallLocation");
     record.displayIcon = ReadRegistryString(child, L"DisplayIcon");
-    record.uninstallString = ReadRegistryString(child, L"UninstallString");
+    record.uninstallString = std::move(uninstallString);
     RegCloseKey(child);
     out.push_back(std::move(record));
   }
@@ -962,9 +1072,8 @@ DiscoverySources ReadLocalSources() {
                     sources.uninstallRecords);
   ReadUninstallView(HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY,
                     sources.uninstallRecords);
+  // HKCU\...\Uninstall is not WOW64-redirected, so a single view suffices.
   ReadUninstallView(HKEY_CURRENT_USER, KEY_WOW64_64KEY,
-                    sources.uninstallRecords);
-  ReadUninstallView(HKEY_CURRENT_USER, KEY_WOW64_32KEY,
                     sources.uninstallRecords);
   ReadUbisoftView(KEY_WOW64_32KEY, sources.ubisoftInstalls);
   ReadUbisoftView(KEY_WOW64_64KEY, sources.ubisoftInstalls);

@@ -4,17 +4,15 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstdint>
 #include <cmath>
 #include <cstdlib>
 #include <cwchar>
 #include <cwctype>
-#include <iomanip>
 #include <iterator>
 #include <limits>
-#include <locale>
 #include <optional>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -27,11 +25,16 @@ struct Result {
   double value = 0.0;
 };
 
+inline std::wstring_view TrimView(std::wstring_view value) {
+  while (!value.empty() && std::iswspace(value.front()) != 0) value.remove_prefix(1);
+  while (!value.empty() && std::iswspace(value.back()) != 0) value.remove_suffix(1);
+  return value;
+}
+
 inline std::wstring Trim(std::wstring value) {
-  auto first = std::find_if_not(value.begin(), value.end(), [](wchar_t ch) { return std::iswspace(ch) != 0; });
-  auto last = std::find_if_not(value.rbegin(), value.rend(), [](wchar_t ch) { return std::iswspace(ch) != 0; }).base();
-  if (first >= last) return L"";
-  return std::wstring(first, last);
+  const std::wstring_view trimmed = TrimView(value);
+  if (trimmed.size() == value.size()) return value;
+  return std::wstring(trimmed);
 }
 
 // Formats `value` with at most `significant` significant digits and at most
@@ -43,23 +46,41 @@ inline std::wstring FormatSignificant(double value, int significant,
   if (!std::isfinite(value)) return L"";
   if (value == 0.0) return L"0";
 
-  std::wostringstream stream;
-  stream.imbue(std::locale::classic());
+  const int clampedSignificant = std::clamp(significant, 1, 32);
+  const int clampedMaxDecimals = std::clamp(maxDecimals, 0, 64);
+  char buffer[160];
   const double magnitude = std::fabs(value);
   if (magnitude >= 1e15 || magnitude < 1e-9) {
-    stream << std::setprecision(significant) << value;
-    return stream.str();
+    const auto result =
+        std::to_chars(buffer, buffer + sizeof(buffer), value,
+                      std::chars_format::general, clampedSignificant);
+    if (result.ec != std::errc{}) return L"";
+    const std::size_t length = static_cast<std::size_t>(result.ptr - buffer);
+    std::wstring out;
+    out.reserve(length);
+    for (std::size_t i = 0; i < length; ++i) {
+      out.push_back(static_cast<wchar_t>(static_cast<unsigned char>(buffer[i])));
+    }
+    return out;
   }
 
   const int integerDigits = static_cast<int>(std::floor(std::log10(magnitude))) + 1;
-  const int decimals = (std::min)(maxDecimals, (std::max)(0, significant - integerDigits));
-  stream << std::fixed << std::setprecision(decimals) << value;
-  std::wstring out = stream.str();
-  if (out.find(L'.') != std::wstring::npos) {
-    while (!out.empty() && out.back() == L'0') out.pop_back();
-    if (!out.empty() && out.back() == L'.') out.pop_back();
+  const int decimals =
+      (std::min)(clampedMaxDecimals, (std::max)(0, clampedSignificant - integerDigits));
+  const auto result = std::to_chars(buffer, buffer + sizeof(buffer), value,
+                                    std::chars_format::fixed, decimals);
+  if (result.ec != std::errc{}) return L"";
+  std::string_view formatted(buffer, static_cast<std::size_t>(result.ptr - buffer));
+  if (formatted.find('.') != std::string_view::npos) {
+    while (!formatted.empty() && formatted.back() == '0') formatted.remove_suffix(1);
+    if (!formatted.empty() && formatted.back() == '.') formatted.remove_suffix(1);
   }
-  if (out == L"-0") out = L"0";
+  if (formatted == "-0") return L"0";
+  std::wstring out;
+  out.reserve(formatted.size());
+  for (const char ch : formatted) {
+    out.push_back(static_cast<wchar_t>(static_cast<unsigned char>(ch)));
+  }
   return out;
 }
 
@@ -92,7 +113,7 @@ inline wchar_t UserDecimalSeparator() {
 // separator still reads as a decimal point, so "1,5" and "1.5" work in every
 // locale. Returns false for a run without digits and for malformed mixes
 // ("1.000,5" with '.' as the decimal) rather than guessing.
-inline bool ReadDecimal(const std::wstring& text, size_t& pos, wchar_t decimal,
+inline bool ReadDecimal(std::wstring_view text, size_t& pos, wchar_t decimal,
                         std::wstring& out) {
   if (decimal != L',') decimal = L'.';
   const wchar_t group = decimal == L',' ? L'.' : L',';
@@ -149,19 +170,116 @@ inline bool ReadDecimal(const std::wstring& text, size_t& pos, wchar_t decimal,
 
 // Appends an exponent ("e3", "E-12") at text[pos] to `out`. It needs digits,
 // so "5e" or "5eur" leave the 'e' for whatever follows.
-inline void ReadExponent(const std::wstring& text, size_t& pos, std::wstring& out) {
+inline void ReadExponent(std::wstring_view text, size_t& pos, std::wstring& out) {
   if (pos >= text.size() || (text[pos] != L'e' && text[pos] != L'E')) return;
   size_t index = pos + 1;
   if (index < text.size() && (text[index] == L'+' || text[index] == L'-')) ++index;
   if (index >= text.size() || text[index] < L'0' || text[index] > L'9') return;
   while (index < text.size() && text[index] >= L'0' && text[index] <= L'9') ++index;
-  out.append(text, pos, index - pos);
+  out.append(text.substr(pos, index - pos));
   pos = index;
+}
+
+// Zero-allocation decimal + optional exponent parser sharing ReadDecimal's rules.
+inline bool ParseDecimalDouble(std::wstring_view text, size_t& pos,
+                               wchar_t decimal, bool allowSign, double& outValue) {
+  if (decimal != L',') decimal = L'.';
+  const wchar_t group = decimal == L',' ? L'.' : L',';
+  size_t scan = pos;
+  char sign = '\0';
+  if (allowSign && scan < text.size() && (text[scan] == L'+' || text[scan] == L'-')) {
+    sign = static_cast<char>(text[scan]);
+    ++scan;
+  }
+
+  auto isDigit = [&](size_t index) {
+    return index < text.size() && text[index] >= L'0' && text[index] <= L'9';
+  };
+  const size_t mantissaStart = scan;
+  size_t end = scan;
+  size_t digits = 0;
+  size_t decimals = 0;
+  size_t groups = 0;
+  for (; end < text.size(); ++end) {
+    const wchar_t ch = text[end];
+    if (ch >= L'0' && ch <= L'9') ++digits;
+    else if (ch == decimal) ++decimals;
+    else if (ch == group) ++groups;
+    else break;
+  }
+  if (digits == 0 || decimals > 1) return false;
+
+  bool grouped = false;
+  if (groups != 0) {
+    size_t index = mantissaStart;
+    while (isDigit(index)) ++index;
+    grouped = index > mantissaStart && index - mantissaStart <= 3 &&
+              text[mantissaStart] != L'0';
+    size_t groupCount = 0;
+    while (grouped && index < end && text[index] == group) {
+      grouped = isDigit(index + 1) && isDigit(index + 2) && isDigit(index + 3) &&
+                !isDigit(index + 4);
+      index += 4;
+      ++groupCount;
+    }
+    if (grouped && index < end && text[index] == decimal) {
+      ++index;
+      while (isDigit(index)) ++index;
+    }
+    grouped = grouped && groupCount != 0 && index == end;
+    if (!grouped && (groups > 1 || decimals != 0)) return false;
+  }
+
+  size_t expEnd = end;
+  if (end < text.size() && (text[end] == L'e' || text[end] == L'E')) {
+    size_t index = end + 1;
+    if (index < text.size() && (text[index] == L'+' || text[index] == L'-')) ++index;
+    if (index < text.size() && text[index] >= L'0' && text[index] <= L'9') {
+      while (index < text.size() && text[index] >= L'0' && text[index] <= L'9') ++index;
+      expEnd = index;
+    }
+  }
+
+  char stackBuf[128];
+  std::string heapBuf;
+  const size_t maxAsciiLen = (sign == '-' ? 1u : 0u) + (expEnd - mantissaStart);
+  char* dst = stackBuf;
+  if (maxAsciiLen >= sizeof(stackBuf)) {
+    heapBuf.resize(maxAsciiLen + 1);
+    dst = heapBuf.data();
+  }
+  size_t len = 0;
+  if (sign == '-') dst[len++] = '-';
+  for (size_t i = mantissaStart; i < end; ++i) {
+    const wchar_t ch = text[i];
+    if (ch == group) {
+      if (!grouped) dst[len++] = '.';
+    } else {
+      dst[len++] = ch == decimal ? '.' : static_cast<char>(ch);
+    }
+  }
+  for (size_t i = end; i < expEnd; ++i) {
+    dst[len++] = static_cast<char>(text[i]);
+  }
+  dst[len] = '\0';
+
+  double parsed = 0.0;
+  const auto res = std::from_chars(dst, dst + len, parsed);
+  if (res.ptr != dst + len) return false;
+  if (res.ec == std::errc::result_out_of_range) {
+    parsed = std::strtod(dst, nullptr);
+  } else if (res.ec != std::errc{}) {
+    return false;
+  }
+  if (!std::isfinite(parsed)) return false;
+  outValue = parsed;
+  pos = expEnd;
+  return true;
 }
 
 // "10:30" is a clock time and "2024-01-15" a date, not a division or a
 // subtraction worth showing above apps. "10:2" still divides.
-inline bool LooksLikeTimeOrDate(const std::wstring& text) {
+inline bool LooksLikeTimeOrDate(std::wstring_view text) {
   auto digitRun = [&](size_t& index) {
     const size_t start = index;
     while (index < text.size() && text[index] >= L'0' && text[index] <= L'9') ++index;
@@ -191,8 +309,8 @@ inline bool LooksLikeTimeOrDate(const std::wstring& text) {
 
 class Parser {
  public:
-  explicit Parser(std::wstring text, wchar_t decimal = UserDecimalSeparator())
-      : text_(std::move(text)), decimal_(decimal) {}
+  explicit Parser(std::wstring_view text, wchar_t decimal = UserDecimalSeparator())
+      : text_(text), decimal_(decimal) {}
 
   bool Parse(double& value) {
     SkipSpaces();
@@ -251,6 +369,7 @@ class Parser {
         const double base = value.value;
         value.value = Sum(base, rhs.percent ? base * rhs.value : rhs.value);
         value.percent = false;
+        if (!std::isfinite(value.value)) return false;
       } else if (Match(L'-')) {
         sawCalculationSyntax_ = true;
         Parsed rhs;
@@ -258,6 +377,7 @@ class Parser {
         const double base = value.value;
         value.value = Sum(base, -(rhs.percent ? base * rhs.value : rhs.value));
         value.percent = false;
+        if (!std::isfinite(value.value)) return false;
       } else {
         return true;
       }
@@ -268,6 +388,7 @@ class Parser {
   // A sum within a few ulps of its larger operand is zero.
   static double Sum(double lhs, double rhs) {
     const double sum = lhs + rhs;
+    if (!std::isfinite(sum)) return sum;
     const double scale = (std::max)(std::fabs(lhs), std::fabs(rhs));
     return std::fabs(sum) <= scale * 4.0 * std::numeric_limits<double>::epsilon() ? 0.0 : sum;
   }
@@ -282,12 +403,14 @@ class Parser {
         if (!ParseUnary(rhs)) return false;
         value.value *= rhs.value;
         value.percent = false;
+        if (!std::isfinite(value.value)) return false;
       } else if (Match(L'/') || Match(L':')) {
         sawCalculationSyntax_ = true;
         Parsed rhs;
         if (!ParseUnary(rhs) || rhs.value == 0.0) return false;
         value.value /= rhs.value;
         value.percent = false;
+        if (!std::isfinite(value.value)) return false;
       } else {
         return true;
       }
@@ -356,13 +479,18 @@ class Parser {
   bool ParseFunctionOrConstant(Parsed& value) {
     const size_t start = pos_;
     while (pos_ < text_.size() && std::iswalpha(text_[pos_])) ++pos_;
-    if (start == pos_) return false;
+    const size_t length = pos_ - start;
+    if (length == 0 || length > 5) return false;
 
-    std::wstring name = text_.substr(start, pos_ - start);
-    std::transform(name.begin(), name.end(), name.begin(), [](wchar_t ch) {
-      return static_cast<wchar_t>(std::towlower(ch));
-    });
-    if (name == L"log" && Match(L'2')) name = L"log2";
+    wchar_t nameBuf[8];
+    for (size_t i = 0; i < length; ++i) {
+      nameBuf[i] = static_cast<wchar_t>(std::towlower(text_[start + i]));
+    }
+    size_t nameLen = length;
+    if (std::wstring_view(nameBuf, nameLen) == L"log" && Match(L'2')) {
+      nameBuf[nameLen++] = L'2';
+    }
+    const std::wstring_view name(nameBuf, nameLen);
 
     if (name == L"pi") {
       value = Parsed{kPi, false};
@@ -374,11 +502,11 @@ class Parser {
       sawValue_ = true;
       return true;
     }
-    static constexpr std::array<const wchar_t*, 12> kFunctions = {
+    static constexpr std::array<std::wstring_view, 12> kFunctions = {
         L"sin", L"cos", L"tan", L"sqrt", L"abs", L"round",
         L"floor", L"ceil", L"ln", L"log", L"log2", L"exp"};
     if (std::none_of(kFunctions.begin(), kFunctions.end(),
-                     [&](const wchar_t* known) { return name == known; })) {
+                     [&](std::wstring_view known) { return name == known; })) {
       return false;
     }
 
@@ -414,17 +542,19 @@ class Parser {
 
   // Arguments are degrees. Multiples of 90 are exact, so sin(180) is 0
   // rather than 1.2e-16, and tan(90) has no value instead of 1.6e16.
-  static bool Trigonometry(const std::wstring& name, double degrees, double& result) {
-    degrees = std::fmod(degrees, 360.0);
-    if (degrees < 0.0) degrees += 360.0;
+  static bool Trigonometry(std::wstring_view name, double degrees, double& result) {
+    degrees = std::remainder(degrees, 360.0);
     if (std::fmod(degrees, 90.0) == 0.0) {
       static constexpr double kSin[] = {0.0, 1.0, 0.0, -1.0};
       static constexpr double kCos[] = {1.0, 0.0, -1.0, 0.0};
-      const int quadrant = static_cast<int>(degrees / 90.0) & 3;
+      const int quadrant =
+          (static_cast<int>(std::lround(degrees / 90.0)) % 4 + 4) & 3;
       if (name == L"tan" && kCos[quadrant] == 0.0) return false;
       result = name == L"sin" ? kSin[quadrant]
              : name == L"cos" ? kCos[quadrant]
-                              : kSin[quadrant] / kCos[quadrant];
+                              : (kSin[quadrant] == 0.0
+                                     ? 0.0
+                                     : kSin[quadrant] / kCos[quadrant]);
       return true;
     }
     const double radians = degrees * kPi / 180.0;
@@ -460,14 +590,10 @@ class Parser {
   }
 
   bool ParseNumber(Parsed& value) {
-    std::wstring number;
-    if (!ReadDecimal(text_, pos_, decimal_, number)) return false;
-    ReadExponent(text_, pos_, number);
+    if (!ParseDecimalDouble(text_, pos_, decimal_, false, value.value)) return false;
     sawValue_ = true;
-    wchar_t* end = nullptr;
-    value.value = std::wcstod(number.c_str(), &end);
     value.percent = false;
-    return end && *end == L'\0' && std::isfinite(value.value);
+    return true;
   }
 
   void SkipSpaces() {
@@ -491,7 +617,7 @@ class Parser {
     return pos_ + len <= text_.size() && text_.compare(pos_, len, expected) == 0;
   }
 
-  std::wstring text_;
+  std::wstring_view text_;
   wchar_t decimal_ = L'.';
   size_t pos_ = 0;
   int depth_ = 0;
@@ -539,11 +665,11 @@ inline bool MayBeCalculation(std::wstring_view raw) {
 // `decimalSeparator` is the locale's decimal point ('.' or ','); tests pass
 // it explicitly.
 inline std::optional<Result> TryEvaluate(
-    std::wstring input, wchar_t decimalSeparator = UserDecimalSeparator()) {
+    std::wstring_view input, wchar_t decimalSeparator = UserDecimalSeparator()) {
   if (!MayBeCalculation(input)) return std::nullopt;
-  input = Trim(std::move(input));
+  input = TrimView(input);
   if (input.empty()) return std::nullopt;
-  if (input.front() == L'=') input = Trim(input.substr(1));
+  if (input.front() == L'=') input = TrimView(input.substr(1));
   if (input.empty() || LooksLikeTimeOrDate(input)) return std::nullopt;
 
   double value = 0.0;
@@ -552,7 +678,7 @@ inline std::optional<Result> TryEvaluate(
 
   std::wstring display = FormatNumber(value);
   if (display.empty()) return std::nullopt;
-  return Result{input, display, value};
+  return Result{std::wstring(input), std::move(display), value};
 }
 
 }  // namespace feathercast::calculator

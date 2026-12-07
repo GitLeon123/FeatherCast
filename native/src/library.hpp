@@ -101,6 +101,27 @@ std::optional<std::wstring> ValidateWebSearch(
     const WebSearch& candidate, const std::vector<WebSearch>& existing,
     std::optional<std::size_t> editingIndex = std::nullopt);
 
+bool KeywordUsedByAutomation(
+    const std::wstring& keyword,
+    const std::vector<settings::Quicklink>& scripts,
+    const std::vector<settings::Quicklink>& workspaces);
+
+std::optional<std::wstring> ValidateAutomationItem(
+    const settings::Quicklink& candidate, bool isScript,
+    const std::vector<settings::Quicklink>& existing,
+    const std::vector<settings::Quicklink>& otherAutomation,
+    const std::vector<settings::Quicklink>& quicklinks,
+    const std::vector<AppAlias>& appAliases,
+    const std::vector<CommandAlias>& commandAliases,
+    const std::vector<snippets::Snippet>& snippets,
+    std::optional<std::size_t> editingIndex = std::nullopt);
+
+std::optional<std::wstring> ValidateCommandShortcut(
+    const CommandAlias& candidate,
+    const std::vector<CommandAlias>& existing,
+    const std::vector<std::wstring>& reservedShortcuts = {},
+    std::optional<std::size_t> editingIndex = std::nullopt);
+
 std::vector<std::size_t> SortedSnippetIndices(
     const std::vector<snippets::Snippet>& snippets);
 std::vector<std::size_t> SortedQuicklinkIndices(

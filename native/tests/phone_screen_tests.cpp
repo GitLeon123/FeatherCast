@@ -125,13 +125,17 @@ std::vector<phone::ScreenPacket> GenerateMediaFixture() {
 }
 
 void TestCodecs(const std::vector<phone::ScreenPacket>& packets) {
-  std::mutex mutex; std::condition_variable wake; int frames = 0; std::vector<std::string> errors;
+  std::mutex mutex; std::condition_variable wake; int frames = 0; std::uint64_t lastSerial = 0; std::vector<std::string> errors;
   phone::ScreenPlaybackCallbacks callbacks;
   callbacks.frame = [&](std::shared_ptr<const phone::ScreenFrame> frame) {
     assert(frame->width == 64 && frame->height == 64 && frame->bgra.size() == 64 * 64 * 4);
     const auto center = frame->bgra.data() + (32 * 64 + 32) * 4;
     assert(center[2] > 180 && center[0] < 70 && center[1] < 70);
-    std::lock_guard lock(mutex); ++frames; wake.notify_all();
+    std::lock_guard lock(mutex);
+    assert(frame->serial > lastSerial);
+    lastSerial = frame->serial;
+    ++frames;
+    wake.notify_all();
   };
   callbacks.status = [&](phone::ScreenPacket packet) {
     std::fprintf(stderr, "Screen playback status (%s): %s\n", packet.state.c_str(), packet.detail.c_str());
@@ -158,6 +162,58 @@ void TestCodecs(const std::vector<phone::ScreenPacket>& packets) {
   for (const auto& error : errors) std::fprintf(stderr, "%s\n", error.c_str());
   std::fprintf(stderr, "Decoded frames: %d; encoded packets: %zu\n", frames, packets.size());
   assert(errors.empty()); assert(frames >= 3);
+}
+
+void TestEarlyPendingPackets() {
+  std::mutex mutex;
+  std::condition_variable wake;
+  std::vector<phone::ScreenPacket> received;
+  phone::ScreenPlaybackCallbacks callbacks;
+  callbacks.status = [&](phone::ScreenPacket packet) {
+    std::lock_guard lock(mutex);
+    received.push_back(std::move(packet));
+    wake.notify_all();
+  };
+  phone::ScreenPlayback playback(callbacks);
+  playback.ArmPending();
+
+  phone::ScreenPacket pending;
+  pending.kind = phone::ScreenPacketKind::State;
+  pending.sessionId = "early-1";
+  pending.state = "pending";
+  pending.detail = "Approve on phone";
+  phone::ScreenPacket wrong;
+  wrong.kind = phone::ScreenPacketKind::State;
+  wrong.sessionId = "other";
+  wrong.state = "error";
+  wrong.detail = "Wrong session";
+  phone::ScreenPacket fastError;
+  fastError.kind = phone::ScreenPacketKind::State;
+  fastError.sessionId = "early-1";
+  fastError.state = "error";
+  fastError.detail = "Screen sharing is off";
+
+  playback.OnPacket(pending);
+  playback.OnPacket(wrong);
+  playback.OnPacket(fastError);
+  {
+    std::lock_guard lock(mutex);
+    assert(received.empty());
+  }
+
+  playback.Begin("early-1");
+  {
+    std::unique_lock lock(mutex);
+    assert(wake.wait_for(lock, std::chrono::seconds(5), [&] { return received.size() >= 2; }));
+    assert(received.size() == 2);
+    assert(received[0].sessionId == "early-1" && received[0].state == "pending" && received[0].detail == "Approve on phone");
+    assert(received[1].sessionId == "early-1" && received[1].state == "error" && received[1].detail == "Screen sharing is off");
+  }
+
+  // ArmPending followed by End discards buffered packets without starting a session.
+  playback.ArmPending();
+  playback.OnPacket(pending);
+  playback.End();
 }
 
 void SaveWindow(HWND window, const std::filesystem::path& path) {
@@ -276,6 +332,7 @@ int wmain(int argc, wchar_t** argv) {
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   Check(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)); Check(MFStartup(MF_VERSION));
   if (argc == 3 && std::wstring_view(argv[1]) == L"--live") return LiveHarness(argv[2]);
+  TestEarlyPendingPackets();
   const auto packets = GenerateMediaFixture(); TestCodecs(packets);
   MFShutdown(); CoUninitialize(); std::puts("phone screen codec tests passed"); return 0;
 }

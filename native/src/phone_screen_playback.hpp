@@ -2,6 +2,7 @@
 
 #include "phone_screen_protocol.hpp"
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 
@@ -12,6 +13,7 @@ struct ScreenFrame {
   int width = 0;
   int height = 0;
   int generation = 0;
+  std::uint64_t serial = 0;
   Bytes bgra;
 };
 
@@ -29,6 +31,9 @@ class ScreenPlayback {
   ~ScreenPlayback();
   ScreenPlayback(const ScreenPlayback&) = delete;
   ScreenPlayback& operator=(const ScreenPlayback&) = delete;
+  // Buffers early packets emitted while a start request is being issued, until
+  // Begin(sessionId) commits the session id or End() aborts.
+  void ArmPending();
   void Begin(std::string sessionId);
   void End();
   void OnPacket(ScreenPacket packet);

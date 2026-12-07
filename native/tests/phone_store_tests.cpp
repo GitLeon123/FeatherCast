@@ -192,6 +192,19 @@ void TestSms() {
   received.smsThreads = {SmsThread{"3", "+333", "", "new person", 700, true}};
   store.Apply(received, 0);
   assert(store.SmsThreads().size() == 3 && store.SmsThreads()[0].thread == "3");
+
+  // When no thread is open (smsThread_ == ""), empty-thread messages must be ignored.
+  PhoneStore emptyStore;
+  emptyStore.Apply(Connected("a", "Pixel"), 0);
+  Event orphanMessages;
+  orphanMessages.kind = EventKind::SmsMessages;
+  orphanMessages.id = "";
+  orphanMessages.smsMessages = {SmsMessage{"0", "orphan", 10, false}};
+  assert(!emptyStore.Apply(orphanMessages, 0).smsMessages && emptyStore.SmsMessages().empty());
+  Event orphanReceived;
+  orphanReceived.kind = EventKind::SmsReceived;
+  orphanReceived.smsThreads = {SmsThread{"", "+000", "", "orphan", 20, true}};
+  assert(!emptyStore.Apply(orphanReceived, 0).smsMessages && emptyStore.SmsMessages().empty());
 }
 
 void TestRemoteFiles() {
@@ -434,12 +447,12 @@ feathercast::app::DisplayItem PhoneItem(feathercast::app::PhoneItemKind kind,
                                         std::wstring text,
                                         std::wstring appName = L"") {
   feathercast::app::DisplayItem item;
-  item.isPhone = true;
-  item.phone.kind = kind;
-  item.phone.id = std::move(id);
-  item.phone.title = std::move(title);
-  item.phone.text = std::move(text);
-  item.phone.appName = std::move(appName);
+  auto& phone = item.MutablePhone();
+  phone.kind = kind;
+  phone.id = std::move(id);
+  phone.title = std::move(title);
+  phone.text = std::move(text);
+  phone.appName = std::move(appName);
   return item;
 }
 
@@ -465,11 +478,11 @@ void TestSearchPipeline() {
   request.empty = false;
   request.query = L"github";
   results = feathercast::search_pipeline::ComputeResults(request);
-  assert(results.flatItems.size() == 1 && results.flatItems[0].phone.id == L"k2");
+  assert(results.flatItems.size() == 1 && results.flatItems[0].Phone().id == L"k2");
 
   request.query = L"dinner";
   results = feathercast::search_pipeline::ComputeResults(request);
-  assert(results.flatItems.size() == 1 && results.flatItems[0].phone.id == L"k1");
+  assert(results.flatItems.size() == 1 && results.flatItems[0].Phone().id == L"k1");
 
   request.query = L"zzzz";
   results = feathercast::search_pipeline::ComputeResults(request);
@@ -478,7 +491,7 @@ void TestSearchPipeline() {
   // Icon keys only exist when image bytes are available.
   auto photo = PhoneItem(PhoneItemKind::Photo, L"p1", L"IMG_1.jpg", L"");
   assert(photo.IconKey().empty());
-  photo.phone.hasImage = true;
+  photo.MutablePhone().hasImage = true;
   assert(photo.IconKey() == L"phone-thumb:p1");
   auto clip = PhoneItem(PhoneItemKind::Clip, L"3", L"hello", L"hello");
   assert(clip.Key() == L"phone:c:3");
@@ -490,11 +503,11 @@ void TestPhoneSuggestions() {
   auto command = [](CommandKind kind, std::wstring id, std::wstring name,
                     std::vector<std::wstring> keywords) {
     feathercast::app::DisplayItem item;
-    item.isCommand = true;
-    item.command = kind;
-    item.commandStableId = std::move(id);
-    item.commandName = std::move(name);
-    item.commandKeywords = std::move(keywords);
+    auto& cmd = item.MutableCommand();
+    cmd.command = kind;
+    cmd.stableId = std::move(id);
+    cmd.name = std::move(name);
+    cmd.keywords = std::move(keywords);
     return item;
   };
   const auto notifications = command(CommandKind::PhoneNotifications, L"phone-notifications",
@@ -524,14 +537,17 @@ void TestPhoneSuggestions() {
   auto results = feathercast::search_pipeline::ComputeResults(request);
   assert(!results.sections.empty() && results.sections[0].title == L"Phone");
   assert(results.sections[0].items.size() == 1);
-  assert(results.sections[0].items[0].command == CommandKind::PhoneNotifications);
+  assert(results.sections[0].items[0].CommandKindValue() == CommandKind::PhoneNotifications);
 
   // An app whose name starts with the query stays first.
   auto snapshot = std::make_shared<feathercast::app::SearchSnapshot>();
   feathercast::app::DisplayItem app;
-  app.app.id = L"photos-app";
-  app.app.name = L"Photos";
-  app.app.source = L"appx";
+  {
+    auto& entry = app.MutableApp();
+    entry.id = L"photos-app";
+    entry.name = L"Photos";
+    entry.source = L"appx";
+  }
   snapshot->pool.push_back(app);
   feathercast::core::SearchItem searchItem;
   searchItem.id = app.Key();
@@ -546,11 +562,59 @@ void TestPhoneSuggestions() {
   for (const auto& section : results.sections) {
     if (section.title == L"Phone") {
       phoneSection = true;
-      assert(section.items[0].command == CommandKind::PhonePhotos);
+      assert(section.items[0].CommandKindValue() == CommandKind::PhonePhotos);
     }
   }
   assert(phoneSection);
   assert(results.sections[0].title != L"Phone");
+}
+
+void TestCapsAndTrimIdleMedia() {
+  PhoneStore store;
+  store.Apply(Connected("a", "Pixel"), 0);
+
+  // Oversized clipboard entries truncate cleanly on a UTF-8 boundary.
+  std::string hugeClip(PhoneStore::kMaxClipBytes - 2, 'a');
+  hugeClip += "\xF0\x9F\x8C\xBB";  // 4-byte emoji crossing the 64 KB cap
+  assert(store.Apply(Clip(hugeClip), 100).clips);
+  assert(store.Clips().size() == 1);
+  assert(store.Clips()[0].text.size() == PhoneStore::kMaxClipBytes - 2);
+
+  // Photo list and remote file list are capped.
+  std::vector<std::string> manyPhotos;
+  manyPhotos.reserve(150);
+  for (int i = 0; i < 150; ++i) manyPhotos.push_back("p" + std::to_string(i));
+  store.Apply(PhotoList(std::move(manyPhotos)), 200);
+  assert(store.Photos().size() == PhoneStore::kMaxPhotos);
+
+  Event manyFiles;
+  manyFiles.kind = EventKind::RemoteFileList;
+  manyFiles.remotePath = "/";
+  manyFiles.files.reserve(2100);
+  for (int i = 0; i < 2100; ++i) {
+    manyFiles.files.push_back(RemoteFile{"f" + std::to_string(i) + ".txt", false, 1, 0});
+  }
+  store.Apply(std::move(manyFiles), 300);
+  assert(store.Files().size() == PhoneStore::kMaxFiles);
+
+  // TrimIdleMedia drops cached binary media while preserving text metadata.
+  store.Apply(Notification("n1", 400, true), 400);
+  store.Apply(Thumb("p0"), 400);
+  Event media;
+  media.kind = EventKind::MediaState;
+  media.media.active = true;
+  media.media.title = "Track";
+  media.media.artJpeg = {1, 2, 3, 4};
+  store.Apply(std::move(media), 400);
+  assert(store.NotificationIcon("n1") && store.PhotoThumb("p0") && store.MediaArt());
+  assert(store.PhotosFetchedAt() == 200);
+
+  store.TrimIdleMedia();
+  assert(!store.NotificationIcon("n1") && !store.PhotoThumb("p0") && !store.MediaArt());
+  assert(store.PhotosFetchedAt() == 0);
+  assert(!store.Notifications().empty() && store.Notifications()[0].info.title == "Title n1");
+  assert(!store.Photos().empty() && store.Photos()[0].info.id == "p0");
+  assert(store.Media().active && store.Media().title == "Track");
 }
 
 }  // namespace
@@ -567,6 +631,7 @@ int main() {
   TestGridMath();
   TestSearchPipeline();
   TestPhoneSuggestions();
+  TestCapsAndTrimIdleMedia();
   std::puts("phone store tests passed");
   return 0;
 }

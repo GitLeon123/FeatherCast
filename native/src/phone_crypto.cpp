@@ -106,14 +106,18 @@ Bytes HmacSha256(const Bytes& key, const Bytes& data) {
 
 Bytes Hkdf(const Bytes& ikm, const Bytes& salt, std::string_view info,
            std::size_t length) {
+  // RFC 5869 limits HKDF-SHA256 output to 255 * HashLen (8160) bytes.
+  if (length > 255u * 32u) return {};
+  if (length == 0) return {};
   const Bytes prk = HmacSha256(salt.empty() ? Bytes(32, 0) : salt, ikm);
   if (prk.empty()) return {};
   Bytes okm;
+  okm.reserve(length);
   Bytes previous;
-  for (std::uint8_t counter = 1; okm.size() < length; ++counter) {
+  for (std::size_t counter = 1; okm.size() < length; ++counter) {
     Bytes block = previous;
     block.insert(block.end(), info.begin(), info.end());
-    block.push_back(counter);
+    block.push_back(static_cast<std::uint8_t>(counter));
     previous = HmacSha256(prk, block);
     if (previous.empty()) return {};
     okm.insert(okm.end(), previous.begin(), previous.end());

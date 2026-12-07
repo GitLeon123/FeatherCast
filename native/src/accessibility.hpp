@@ -959,6 +959,9 @@ class Window final : public IAccessible,
     if ((item->state & (STATE_SYSTEM_UNAVAILABLE | STATE_SYSTEM_INVISIBLE)) != 0) {
       return E_ACCESSDENIED;
     }
+    if (item->defaultAction.empty() && item->role != ROLE_SYSTEM_CHECKBUTTON) {
+      return DISP_E_MEMBERNOTFOUND;
+    }
     model->AccessibleInvokeChild(hwnd_, *id);
     return S_OK;
   }
@@ -969,7 +972,8 @@ class Window final : public IAccessible,
     const auto id = ChildId(child);
     const auto item = ItemFor(model, child);
     if (!id || !item) return E_INVALIDARG;
-    if ((item->state & (STATE_SYSTEM_UNAVAILABLE | STATE_SYSTEM_INVISIBLE)) != 0) {
+    if ((item->state & (STATE_SYSTEM_UNAVAILABLE | STATE_SYSTEM_INVISIBLE |
+                        STATE_SYSTEM_READONLY)) != 0) {
       return E_ACCESSDENIED;
     }
     return model->AccessibleSetValue(hwnd_, *id, value ? value : L"");

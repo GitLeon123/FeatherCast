@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <future>
 #include <fstream>
+#include <memory>
 #include <mutex>
 
 namespace {
@@ -324,6 +325,80 @@ int main() {
   cancelable.Stop();
   assert(canceledFuture.wait_for(std::chrono::seconds(2)) ==
          std::future_status::ready);
+
+  {
+    // Re-entrant Run() from completed_() must never self-join deadlock.
+    std::mutex reentrantMutex;
+    std::condition_variable reentrantCv;
+    int secondResult = 0;
+    std::unique_ptr<feathercast::runtime::SingleOperationService<int>>
+        reentrant;
+    reentrant =
+        std::make_unique<feathercast::runtime::SingleOperationService<int>>(
+            [&](int value) {
+              if (value == 1) {
+                const bool queued = reentrant->Run(
+                    [](std::stop_token) -> std::optional<int> { return 2; });
+                assert(queued);
+              } else {
+                {
+                  std::lock_guard lock(reentrantMutex);
+                  secondResult = value;
+                }
+                reentrantCv.notify_all();
+              }
+            });
+    assert(reentrant->Run(
+        [](std::stop_token) -> std::optional<int> { return 1; }));
+    {
+      std::unique_lock lock(reentrantMutex);
+      assert(reentrantCv.wait_for(lock, std::chrono::seconds(3),
+                                  [&] { return secondResult == 2; }));
+    }
+    reentrant->Stop();
+  }
+
+  {
+    // IconResolver workers self-detach on idle exit and respawn cleanly.
+    std::mutex idleMutex;
+    std::condition_variable idleCv;
+    int idleCompleted = 0;
+    feathercast::runtime::IconResolver idleIcons(
+        [&](feathercast::runtime::DecodedIcon) {
+          {
+            std::lock_guard lock(idleMutex);
+            ++idleCompleted;
+          }
+          idleCv.notify_all();
+        });
+    idleIcons.Start(
+        1,
+        [](const std::wstring& key, std::stop_token) {
+          feathercast::runtime::DecodedIcon icon;
+          icon.key = key;
+          icon.width = 1;
+          icon.height = 1;
+          icon.stride = 4;
+          icon.pixels.resize(4);
+          return std::optional{std::move(icon)};
+        },
+        std::chrono::milliseconds(50));
+    assert(idleIcons.Queue(L"first-idle"));
+    {
+      std::unique_lock lock(idleMutex);
+      assert(idleCv.wait_for(lock, std::chrono::seconds(2),
+                             [&] { return idleCompleted == 1; }));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    assert(idleIcons.Queue(L"after-idle"));
+    {
+      std::unique_lock lock(idleMutex);
+      assert(idleCv.wait_for(lock, std::chrono::seconds(2),
+                             [&] { return idleCompleted == 2; }));
+    }
+    idleIcons.Stop();
+  }
+
   CoUninitialize();
   return 0;
 }

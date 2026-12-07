@@ -95,17 +95,17 @@ void DrawDisk(RenderedImage& image, int centerX, int centerY, int radius,
 
 void DrawLine(RenderedImage& image, Point first, Point second,
               std::uint32_t strokeWidth, Color color) {
-  const int dx = second.x - first.x;
-  const int dy = second.y - first.y;
-  const int steps = std::max(std::abs(dx), std::abs(dy));
+  const std::int64_t dx = static_cast<std::int64_t>(second.x) - first.x;
+  const std::int64_t dy = static_cast<std::int64_t>(second.y) - first.y;
+  const std::int64_t steps = std::max(std::abs(dx), std::abs(dy));
   const int radius = std::max(0, static_cast<int>(strokeWidth + 1) / 2);
   if (steps == 0) {
     DrawDisk(image, first.x, first.y, radius, color);
     return;
   }
-  for (int step = 0; step <= steps; ++step) {
-    const int x = first.x + dx * step / steps;
-    const int y = first.y + dy * step / steps;
+  for (std::int64_t step = 0; step <= steps; ++step) {
+    const int x = static_cast<int>(first.x + dx * step / steps);
+    const int y = static_cast<int>(first.y + dy * step / steps);
     DrawDisk(image, x, y, radius, color);
   }
 }
@@ -168,8 +168,9 @@ void DrawArrow(RenderedImage& image, Point first, Point second,
 
 void DrawText(RenderedImage& image, const Annotation& annotation, Rect crop) {
   if (annotation.text.empty()) return;
+  const LocalRect unclipped = ToLocal(AnnotationTextBounds(annotation), crop);
   const LocalRect local = Clip(
-      ToLocal(AnnotationTextBounds(annotation), crop),
+      unclipped,
       static_cast<int>(image.width), static_cast<int>(image.height));
   if (local.Empty()) return;
   const std::size_t width = static_cast<std::size_t>(local.right - local.left);
@@ -178,6 +179,14 @@ void DrawText(RenderedImage& image, const Annotation& annotation, Rect crop) {
       width > std::numeric_limits<std::size_t>::max() / height / 4) {
     return;
   }
+  std::wstring family = annotation.fontFamily;
+  const std::size_t comma = family.find(L',');
+  if (comma != std::wstring::npos) family.resize(comma);
+  const auto first = family.find_first_not_of(L" \t");
+  const auto last = family.find_last_not_of(L" \t");
+  family = first == std::wstring::npos
+               ? L"Segoe UI"
+               : family.substr(first, last - first + 1);
   BITMAPINFO info{};
   info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
   info.bmiHeader.biWidth = static_cast<LONG>(width);
@@ -205,14 +214,6 @@ void DrawText(RenderedImage& image, const Annotation& annotation, Rect crop) {
   const HGDIOBJ previousBitmap = SelectObject(dc, bitmap);
   const int fontHeight = -static_cast<int>(std::max<std::uint32_t>(12,
                                                                     annotation.fontSize));
-  std::wstring family = annotation.fontFamily;
-  const std::size_t comma = family.find(L',');
-  if (comma != std::wstring::npos) family.resize(comma);
-  const auto first = family.find_first_not_of(L" \t");
-  const auto last = family.find_last_not_of(L" \t");
-  family = first == std::wstring::npos
-               ? L"Segoe UI"
-               : family.substr(first, last - first + 1);
   HFONT font = CreateFontW(fontHeight, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE,
                            FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                            CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
@@ -221,7 +222,10 @@ void DrawText(RenderedImage& image, const Annotation& annotation, Rect crop) {
   SetBkMode(dc, TRANSPARENT);
   SetTextColor(dc, RGB(annotation.color.red, annotation.color.green,
                        annotation.color.blue));
-  RECT target{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
+  RECT target{static_cast<LONG>(unclipped.left - local.left),
+              static_cast<LONG>(unclipped.top - local.top),
+              static_cast<LONG>(unclipped.right - local.left),
+              static_cast<LONG>(unclipped.bottom - local.top)};
   DrawTextW(dc, annotation.text.c_str(), static_cast<int>(annotation.text.size()),
             &target, DT_NOPREFIX | DT_WORDBREAK | DT_EXPANDTABS);
   if (previousFont) SelectObject(dc, previousFont);
@@ -301,16 +305,17 @@ void ApplyPixelate(RenderedImage& image, LocalRect rect, int blockSize) {
   }
 }
 
-// One box-filter pass over `length` pixels spaced `step` bytes apart, with a
-// running sum so the cost does not grow with the (DPI-scaled) radius. The
-// window is clipped to the line, matching the region-local sampling of the
-// editor preview.
-void BoxBlurLine(const std::uint8_t* source, std::uint8_t* destination,
-                 std::size_t step, int length, int radius) {
-  std::uint32_t sums[4]{};
+// One box-filter pass over `length` pixels, reading every `sourceStep` bytes
+// and writing every `destinationStep` bytes with a running sum so cost does
+// not grow with the (DPI-scaled) radius. The window is clipped to the line,
+// matching the region-local sampling of the editor preview.
+void BoxBlurLine(const std::uint8_t* source, std::size_t sourceStep,
+                 std::uint8_t* destination, std::size_t destinationStep,
+                 int length, int radius) {
+  std::uint32_t sums[3]{};
   const auto add = [&](int index, bool remove) {
-    const auto* pixel = source + static_cast<std::size_t>(index) * step;
-    for (int channel = 0; channel < 4; ++channel) {
+    const auto* pixel = source + static_cast<std::size_t>(index) * sourceStep;
+    for (int channel = 0; channel < 3; ++channel) {
       if (remove) sums[channel] -= pixel[channel];
       else sums[channel] += pixel[channel];
     }
@@ -322,11 +327,13 @@ void BoxBlurLine(const std::uint8_t* source, std::uint8_t* destination,
     const int low = std::max(0, index - radius);
     const int high = std::min(length - 1, index + radius);
     const auto count = static_cast<std::uint32_t>(high - low + 1);
-    auto* pixel = destination + static_cast<std::size_t>(index) * step;
-    for (int channel = 0; channel < 4; ++channel) {
+    auto* pixel =
+        destination + static_cast<std::size_t>(index) * destinationStep;
+    for (int channel = 0; channel < 3; ++channel) {
       pixel[channel] =
           static_cast<std::uint8_t>((sums[channel] + count / 2) / count);
     }
+    pixel[3] = 255;
     if (index - radius >= 0) add(index - radius, true);
     if (index + radius + 1 < length) add(index + radius + 1, false);
   }
@@ -339,35 +346,31 @@ void ApplyBlur(RenderedImage& image, LocalRect rect, int radius) {
   radius = std::max(1, radius);
   const int width = rect.right - rect.left;
   const int height = rect.bottom - rect.top;
-  std::vector<std::uint8_t> source(static_cast<std::size_t>(width) * height * 4);
-  std::vector<std::uint8_t> horizontal(source.size());
-  for (int y = 0; y < height; ++y) {
-    std::memcpy(source.data() + static_cast<std::size_t>(y) * width * 4,
-                image.pixels.data() +
-                    static_cast<std::size_t>(rect.top + y) * image.stride +
-                    static_cast<std::size_t>(rect.left) * 4,
-                static_cast<std::size_t>(width) * 4);
-  }
+  // Separable 1D scratch avoids allocating 2x full-rect RGBA buffers (up to
+  // 320 MB on large captures) while producing identical blurred pixels.
+  std::vector<std::uint8_t> scratch(
+      static_cast<std::size_t>(std::max(width, height)) * 4);
   const std::size_t rowBytes = static_cast<std::size_t>(width) * 4;
   for (int y = 0; y < height; ++y) {
-    BoxBlurLine(source.data() + static_cast<std::size_t>(y) * rowBytes,
-                horizontal.data() + static_cast<std::size_t>(y) * rowBytes, 4,
-                width, radius);
+    auto* row = image.pixels.data() +
+                static_cast<std::size_t>(rect.top + y) * image.stride +
+                static_cast<std::size_t>(rect.left) * 4;
+    BoxBlurLine(row, 4, scratch.data(), 4, width, radius);
+    std::memcpy(row, scratch.data(), rowBytes);
   }
-  // The vertical pass writes back into `source`, which is no longer needed.
   for (int x = 0; x < width; ++x) {
-    BoxBlurLine(horizontal.data() + static_cast<std::size_t>(x) * 4,
-                source.data() + static_cast<std::size_t>(x) * 4, rowBytes,
-                height, radius);
-  }
-  for (int y = 0; y < height; ++y) {
-    auto* destination = image.pixels.data() +
-                        static_cast<std::size_t>(rect.top + y) * image.stride +
-                        static_cast<std::size_t>(rect.left) * 4;
-    std::memcpy(destination,
-                source.data() + static_cast<std::size_t>(y) * rowBytes,
-                rowBytes);
-    for (int x = 0; x < width; ++x) destination[x * 4 + 3] = 255;
+    auto* column = image.pixels.data() +
+                   static_cast<std::size_t>(rect.top) * image.stride +
+                   static_cast<std::size_t>(rect.left + x) * 4;
+    BoxBlurLine(column, image.stride, scratch.data(), 4, height, radius);
+    for (int y = 0; y < height; ++y) {
+      auto* destination = column + static_cast<std::size_t>(y) * image.stride;
+      const auto* source = scratch.data() + static_cast<std::size_t>(y) * 4;
+      destination[0] = source[0];
+      destination[1] = source[1];
+      destination[2] = source[2];
+      destination[3] = 255;
+    }
   }
 }
 
@@ -409,13 +412,20 @@ std::optional<RenderedImage> Render(const Draft& draft, Rect crop,
     const LocalRect local = Clip(
         ToLocal(annotation.bounds, crop), static_cast<int>(crop.Width()),
         static_cast<int>(crop.Height()));
-    const std::uint64_t area =
-        static_cast<std::uint64_t>(std::max(0, local.right - local.left)) *
+    const std::uint64_t localWidth =
+        static_cast<std::uint64_t>(std::max(0, local.right - local.left));
+    const std::uint64_t localHeight =
         static_cast<std::uint64_t>(std::max(0, local.bottom - local.top));
-    const std::uint64_t scratchBytes =
-        area > std::numeric_limits<std::uint64_t>::max() / 8
-            ? std::numeric_limits<std::uint64_t>::max()
-            : area * (annotation.tool == Tool::Blur ? 8 : 4);
+    std::uint64_t scratchBytes = 0;
+    if (annotation.tool == Tool::Blur) {
+      scratchBytes = std::max(localWidth, localHeight) * 4;
+    } else {
+      const std::uint64_t area = localWidth * localHeight;
+      scratchBytes =
+          area > std::numeric_limits<std::uint64_t>::max() / 4
+              ? std::numeric_limits<std::uint64_t>::max()
+              : area * 4;
+    }
     if (scratchBytes > std::numeric_limits<std::uint64_t>::max() -
                             sourceBytes - outputBytes ||
         sourceBytes + outputBytes + scratchBytes > kMaxRenderWorkingBytes) {

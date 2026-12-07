@@ -1,3 +1,4 @@
+#include "discovery.hpp"
 #include "discovery_service.hpp"
 #include "app_cache.hpp"
 #include "test_framework.hpp"
@@ -211,5 +212,65 @@ int main() {
   stopping.Stop();
   assert(std::chrono::steady_clock::now() - stopStarted < std::chrono::milliseconds(500));
   assert(shutdownAttempts == 1 && shutdownErrors == 0);
+
+  {
+    // Idle worker self-detaches cleanly and respawns for subsequent refreshes.
+    std::uint64_t idlePublished = 0;
+    feathercast::discovery_runtime::DiscoveryService idleService(
+        [&](feathercast::app::DiscoveryResult result) {
+          {
+            std::lock_guard lock(mutex);
+            idlePublished = result.generation;
+          }
+          cv.notify_all();
+        });
+    idleService.Start(
+        [](const feathercast::app::DiscoveryRequest& request, std::stop_token) {
+          feathercast::app::DiscoveryResult result;
+          result.generation = request.generation;
+          return std::optional{std::move(result)};
+        },
+        std::chrono::milliseconds(50));
+    feathercast::app::DiscoveryRequest req1;
+    req1.generation = 41;
+    assert(idleService.Refresh(req1));
+    {
+      std::unique_lock lock(mutex);
+      assert(cv.wait_for(lock, std::chrono::seconds(2),
+                         [&] { return idlePublished == 41; }));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    feathercast::app::DiscoveryRequest req2;
+    req2.generation = 42;
+    assert(idleService.Refresh(req2));
+    {
+      std::unique_lock lock(mutex);
+      assert(cv.wait_for(lock, std::chrono::seconds(2),
+                         [&] { return idlePublished == 42; }));
+    }
+    idleService.Stop();
+  }
+
+  {
+    // ShouldMergeApps reuses a caller-supplied CanonicalPathCache.
+    feathercast::discovery::CanonicalPathCache pathCache;
+    feathercast::app::AppEntry a;
+    a.id = L"C:\\Shortcuts\\DemoA.lnk";
+    a.name = L"Demo";
+    a.launchTarget = a.id;
+    a.targetPath = L"C:\\Program Files\\Demo\\demo.exe";
+    feathercast::app::AppEntry b;
+    b.id = L"C:\\Shortcuts\\DemoB.lnk";
+    b.name = L"Demo";
+    b.launchTarget = b.id;
+    b.targetPath = L"c:/program files/demo/DEMO.EXE";
+    assert(feathercast::discovery::ShouldMergeApps(a, b, &pathCache));
+    assert(pathCache.contains(a.targetPath));
+    assert(pathCache.contains(b.targetPath));
+    const std::size_t cachedSize = pathCache.size();
+    assert(feathercast::discovery::ShouldMergeApps(b, a, &pathCache));
+    assert(pathCache.size() == cachedSize);
+  }
+
   return 0;
 }

@@ -153,13 +153,15 @@ IconResolver::~IconResolver() {
   Stop();
 }
 
-void IconResolver::Start(std::size_t workers, Resolve resolve) {
+void IconResolver::Start(std::size_t workers, Resolve resolve,
+                         std::chrono::milliseconds idleTimeout) {
   std::lock_guard lock(mutex_);
   if (started_) return;
   stopping_ = false;
   started_ = true;
   operationStop_ = std::stop_source{};
   resolve_ = std::move(resolve);
+  idleTimeout_ = idleTimeout.count() > 0 ? idleTimeout : std::chrono::seconds(30);
   maxWorkers_ = std::max<std::size_t>(1, workers);
   workers_.reserve(maxWorkers_);
 }
@@ -178,22 +180,31 @@ void IconResolver::ReapExitedLocked(std::vector<std::unique_ptr<WorkerSlot>>& ou
 
 void IconResolver::Stop() {
   std::vector<std::unique_ptr<WorkerSlot>> workers;
+  std::shared_ptr<ExitGate> gate;
   {
     std::lock_guard lock(mutex_);
-    if (!started_ && workers_.empty()) return;
-    stopping_ = true;
-    started_ = false;
-    operationStop_.request_stop();
-    jobs_.clear();
-    pending_.clear();
-    for (auto& slot : workers_) {
-      if (slot && slot->thread.joinable()) slot->thread.request_stop();
+    if (!started_ && workers_.empty()) {
+      gate = exitGate_;
+    } else {
+      stopping_ = true;
+      started_ = false;
+      operationStop_.request_stop();
+      jobs_.clear();
+      pending_.clear();
+      for (auto& slot : workers_) {
+        if (slot && slot->thread.joinable()) slot->thread.request_stop();
+      }
+      workers.swap(workers_);
+      gate = exitGate_;
     }
-    workers.swap(workers_);
   }
   cv_.notify_all();
   for (auto& slot : workers) {
     if (slot && slot->thread.joinable()) slot->thread.join();
+  }
+  if (gate) {
+    std::unique_lock gateLock(gate->mutex);
+    gate->cv.wait(gateLock, [&] { return gate->active == 0; });
   }
   std::lock_guard lock(mutex_);
   resolve_ = {};
@@ -218,9 +229,26 @@ bool IconResolver::Queue(std::wstring key) {
       if (idleWorkers_ == 0 && liveWorkers_ < maxWorkers_) {
         auto slot = std::make_unique<WorkerSlot>();
         WorkerSlot* slotPtr = slot.get();
+        auto gate = exitGate_;
+        {
+          std::lock_guard gateLock(gate->mutex);
+          ++gate->active;
+        }
         ++liveWorkers_;
-        slot->thread = std::jthread(
-            [this, slotPtr](std::stop_token token) { WorkerLoop(token, slotPtr); });
+        try {
+          slot->thread = std::jthread(
+              [this, slotPtr, gate](std::stop_token token) {
+                WorkerLoop(token, slotPtr, gate);
+              });
+        } catch (...) {
+          if (liveWorkers_ > 0) --liveWorkers_;
+          {
+            std::lock_guard gateLock(gate->mutex);
+            if (gate->active > 0) --gate->active;
+          }
+          gate->cv.notify_all();
+          throw;
+        }
         workers_.push_back(std::move(slot));
       } else {
         notify = true;
@@ -242,8 +270,34 @@ void IconResolver::ClearPending() {
   pending_.clear();
 }
 
-void IconResolver::WorkerLoop(std::stop_token stopToken, WorkerSlot* slot) {
+void IconResolver::WorkerLoop(std::stop_token stopToken, WorkerSlot* slot,
+                              std::shared_ptr<ExitGate> gate) {
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+  const auto finishAndDetach = [this, slot, &gate]() {
+    std::jthread self;
+    {
+      std::lock_guard lock(mutex_);
+      if (!stopping_) {
+        auto it = std::find_if(
+            workers_.begin(), workers_.end(),
+            [slot](const auto& item) { return item.get() == slot; });
+        if (it != workers_.end()) {
+          self = std::move((*it)->thread);
+          workers_.erase(it);
+        }
+      } else {
+        slot->exited = true;
+      }
+    }
+    // Never touch `this` after unlocking `mutex_`.
+    if (self.joinable()) self.detach();
+    {
+      std::lock_guard gateLock(gate->mutex);
+      if (gate->active > 0) --gate->active;
+    }
+    gate->cv.notify_all();
+  };
+
   const HRESULT coResult = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
   if (FAILED(coResult)) {
     if (failed_) {
@@ -252,14 +306,20 @@ void IconResolver::WorkerLoop(std::stop_token stopToken, WorkerSlot* slot) {
             std::runtime_error("icon worker COM initialization failed")));
       } catch (...) {}
     }
-    std::lock_guard lock(mutex_);
-    if (liveWorkers_ > 0) --liveWorkers_;
-    slot->exited = true;
+    {
+      std::lock_guard lock(mutex_);
+      if (liveWorkers_ > 0) --liveWorkers_;
+    }
+    finishAndDetach();
     return;
   }
   Microsoft::WRL::ComPtr<IWICImagingFactory> wicFactory;
   g_iconWorkerWicFactory = &wicFactory;
-  constexpr auto kIdleTimeout = std::chrono::seconds(30);
+  std::chrono::milliseconds idleTimeout{std::chrono::seconds(30)};
+  {
+    std::lock_guard lock(mutex_);
+    idleTimeout = idleTimeout_;
+  }
   for (;;) {
     std::wstring key;
     Resolve resolve;
@@ -268,7 +328,7 @@ void IconResolver::WorkerLoop(std::stop_token stopToken, WorkerSlot* slot) {
     {
       std::unique_lock lock(mutex_);
       ++idleWorkers_;
-      const bool woke = cv_.wait_for(lock, kIdleTimeout, [&] {
+      const bool woke = cv_.wait_for(lock, idleTimeout, [&] {
         return !jobs_.empty() || stopping_ || stopToken.stop_requested();
       });
       --idleWorkers_;
@@ -304,8 +364,7 @@ void IconResolver::WorkerLoop(std::stop_token stopToken, WorkerSlot* slot) {
   g_iconWorkerWicFactory = nullptr;
   wicFactory.Reset();
   CoUninitialize();
-  std::lock_guard lock(mutex_);
-  slot->exited = true;
+  finishAndDetach();
 }
 
 }  // namespace feathercast::runtime

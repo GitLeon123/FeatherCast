@@ -167,5 +167,73 @@ int main() {
                        [&] { return recoveredRevision == 201; }));
   }
   resilientSnapshots.Stop();
+
+  {
+    // Workers self-detach cleanly on idle exit and respawn for later work.
+    unsigned long long idleGen = 0;
+    feathercast::search::SearchCoordinator idleSearch(
+        [&](feathercast::app::ResultsCollection result) {
+          {
+            std::lock_guard lock(mutex);
+            idleGen = result.generation;
+          }
+          cv.notify_all();
+        });
+    idleSearch.Start(
+        [](const feathercast::app::QueryRequest& request) {
+          feathercast::app::ResultsCollection result;
+          result.generation = request.generation;
+          return result;
+        },
+        std::chrono::milliseconds(50));
+    feathercast::app::QueryRequest q1;
+    q1.generation = 301;
+    assert(idleSearch.Query(q1));
+    {
+      std::unique_lock lock(mutex);
+      assert(cv.wait_for(lock, std::chrono::seconds(2),
+                         [&] { return idleGen == 301; }));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    feathercast::app::QueryRequest q2;
+    q2.generation = 302;
+    assert(idleSearch.Query(q2));
+    {
+      std::unique_lock lock(mutex);
+      assert(cv.wait_for(lock, std::chrono::seconds(2),
+                         [&] { return idleGen == 302; }));
+    }
+    idleSearch.Stop();
+
+    std::uint64_t idleRev = 0;
+    feathercast::search::SnapshotCoordinator idleSnapshots(
+        [&](feathercast::app::SnapshotBuildResult result) {
+          {
+            std::lock_guard lock(mutex);
+            idleRev = result.revision;
+          }
+          cv.notify_all();
+        });
+    idleSnapshots.Start(
+        [](const feathercast::app::Settings&) {
+          return std::make_shared<feathercast::app::SearchSnapshot>();
+        },
+        std::chrono::milliseconds(50));
+    assert(idleSnapshots.UpdateCorpus({401, {}}));
+    {
+      std::unique_lock lock(mutex);
+      assert(cv.wait_for(lock, std::chrono::seconds(2),
+                         [&] { return idleRev == 401; }));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    assert(idleSnapshots.UpdateCorpus({402, {}}));
+    {
+      std::unique_lock lock(mutex);
+      assert(cv.wait_for(lock, std::chrono::seconds(2),
+                         [&] { return idleRev == 402; }));
+    }
+    idleSnapshots.Stop();
+  }
+
   return 0;
 }

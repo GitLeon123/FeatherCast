@@ -9,10 +9,15 @@ import android.media.session.PlaybackState
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import app.feathercast.protocol.MediaInfo
 import app.feathercast.protocol.PhoneMessages
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
-import java.util.concurrent.Executors
 
 /**
  * Follows the active media session (Spotify, YouTube, …) and reports it to the
@@ -24,13 +29,17 @@ object MediaWatcher {
     private var manager: MediaSessionManager? = null
     private var controller: MediaController? = null
     private var lastTrack = ""
+    private var artSentForTrack = false
     private var sentNone = false
     private val updates = MediaUpdateFilter()
     private var labelPackage = ""
     private var label = ""
     private val sendNow = Runnable { send() }
-    // Album art is scaled and compressed off the main thread; one worker keeps updates in order.
-    private val worker = Executors.newSingleThreadExecutor()
+    // Album art is scaled and compressed off the main thread; serialized lane avoids a permanent idle thread.
+    private val worker = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO.limitedParallelism(1) +
+            CoroutineExceptionHandler { _, error -> Log.w("FeatherCast", "Media worker failed", error) },
+    )
 
     private val sessionsListener = MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
         pick(controllers.orEmpty())
@@ -76,6 +85,7 @@ object MediaWatcher {
     fun sendSnapshot() {
         main.post {
             lastTrack = ""
+            artSentForTrack = false
             sentNone = false
             updates.reset()
             labelPackage = ""
@@ -91,6 +101,7 @@ object MediaWatcher {
         updates.reset()
         sentNone = false
         lastTrack = ""
+        artSentForTrack = false
         labelPackage = ""
         main.removeCallbacks(sendNow)
     }
@@ -131,7 +142,8 @@ object MediaWatcher {
                 sentNone = true
                 updates.reset()
                 lastTrack = ""
-                worker.execute { link.send(PhoneMessages.mediaNone()) }
+                artSentForTrack = false
+                worker.launch { link.send(PhoneMessages.mediaNone()) }
             }
             return
         }
@@ -164,14 +176,24 @@ object MediaWatcher {
             volume = info?.currentVolume ?: -1,
             volumeMax = info?.maxVolume ?: 0,
         )
-        if (!updates.shouldSend(media, state?.playbackSpeed ?: 1f)) return
-        sentNone = false
         val track = "${active.packageName}|$title|$artist"
         val newTrack = track != lastTrack
+        val lateArt = !newTrack && !artSentForTrack && hasArtwork(metadata)
+        val changed = updates.shouldSend(media, state?.playbackSpeed ?: 1f)
+        if (!changed && !lateArt) return
+        sentNone = false
         lastTrack = track
+        if (newTrack) artSentForTrack = false
+        val hasArt = (newTrack || lateArt) && hasArtwork(metadata)
+        if (hasArt) artSentForTrack = true
         val json = PhoneMessages.mediaState(media)
-        worker.execute { link.send(json, if (newTrack) artJpeg(metadata) else ByteArray(0)) }
+        worker.launch { link.send(json, if (hasArt) artJpeg(metadata) else ByteArray(0)) }
     }
+
+    private fun hasArtwork(metadata: MediaMetadata): Boolean =
+        metadata.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART) != null ||
+            metadata.getBitmap(MediaMetadata.METADATA_KEY_ART) != null ||
+            metadata.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON) != null
 
     private fun appLabel(pkg: String): String {
         val pm = PhoneApp.instance.packageManager

@@ -61,11 +61,24 @@ inline int HexDigit(wchar_t ch) {
 // A finite decimal number with an optional unit suffix ("%", "deg").
 struct Number {
   double value = 0;
-  std::wstring unit;
+  std::wstring_view unit;
 };
 
+inline bool EqualsIgnoreCaseAscii(std::wstring_view value,
+                                  std::wstring_view lowerLiteral) {
+  if (value.size() != lowerLiteral.size()) return false;
+  for (std::size_t i = 0; i < value.size(); ++i) {
+    wchar_t ch = value[i];
+    if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+    if (ch != lowerLiteral[i]) return false;
+  }
+  return true;
+}
+
 inline std::optional<Number> ParseNumber(std::wstring_view token) {
-  std::string ascii;
+  if (token.empty() || token.size() > 64) return std::nullopt;
+  char ascii[65];
+  std::size_t asciiLen = 0;
   std::size_t index = 0;
   for (; index < token.size(); ++index) {
     const wchar_t ch = token[index];
@@ -78,28 +91,21 @@ inline std::optional<Number> ParseNumber(std::wstring_view token) {
              token[index + 1] == L'-' || token[index + 1] == L'+'))) {
         break;
       }
-      ascii.push_back(static_cast<char>(ch));
+      ascii[asciiLen++] = static_cast<char>(ch);
     } else {
       break;
     }
   }
-  if (ascii.empty()) return std::nullopt;
-  const char* begin = ascii.data();
+  if (asciiLen == 0) return std::nullopt;
+  const char* begin = ascii;
   if (*begin == '+') ++begin;
   double parsed = 0;
-  const auto result = std::from_chars(begin, ascii.data() + ascii.size(), parsed);
-  if (result.ec != std::errc{} || result.ptr != ascii.data() + ascii.size() ||
+  const auto result = std::from_chars(begin, ascii + asciiLen, parsed);
+  if (result.ec != std::errc{} || result.ptr != ascii + asciiLen ||
       !std::isfinite(parsed)) {
     return std::nullopt;
   }
-  Number number;
-  number.value = parsed;
-  for (; index < token.size(); ++index) {
-    wchar_t ch = token[index];
-    if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
-    number.unit.push_back(ch);
-  }
-  return number;
+  return Number{parsed, token.substr(index)};
 }
 
 inline std::optional<double> ParseAlpha(std::wstring_view token) {
@@ -151,7 +157,8 @@ inline Hsl ToHsl(const Rgba& rgba) {
   else if (high == g) hue = (b - r) / delta + 2.0;
   else hue = (r - g) / delta + 4.0;
   hue *= 60.0;
-  if (hue < 0) hue += 360.0;
+  if (hue < 0.0) hue += 360.0;
+  if (hue >= 360.0 || hue == 0.0) hue = 0.0;
   hsl.hue = hue;
   return hsl;
 }
@@ -229,30 +236,45 @@ inline std::optional<Parsed> Parse(std::wstring_view input) {
   if (first != L'r' && first != L'R' && first != L'h' && first != L'H') {
     return std::nullopt;
   }
-  const std::size_t openRaw = input.find(L'(');
-  if (openRaw == std::wstring_view::npos || openRaw < 3) return std::nullopt;
+  const std::size_t open = input.find(L'(');
+  if (open == std::wstring_view::npos || open < 3) return std::nullopt;
 
-  std::wstring lowered(input);
-  for (auto& ch : lowered) {
-    if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
-  }
-  const std::size_t open = openRaw;
-  std::wstring function = lowered.substr(0, open);
-  while (!function.empty() && detail::IsSpace(function.back())) function.pop_back();
-  const bool rgb = function == L"rgb" || function == L"rgba";
-  const bool hsl = function == L"hsl" || function == L"hsla";
+  std::wstring_view function = input.substr(0, open);
+  while (!function.empty() && detail::IsSpace(function.back())) function.remove_suffix(1);
+  const bool rgb = detail::EqualsIgnoreCaseAscii(function, L"rgb") ||
+                   detail::EqualsIgnoreCaseAscii(function, L"rgba");
+  const bool hsl = detail::EqualsIgnoreCaseAscii(function, L"hsl") ||
+                   detail::EqualsIgnoreCaseAscii(function, L"hsla");
   if (!rgb && !hsl) return std::nullopt;
-  std::wstring_view inner = std::wstring_view(lowered).substr(open + 1);
+
+  std::wstring_view inner = input.substr(open + 1);
   // A missing ")" is accepted while the user is still typing.
   if (const std::size_t close = inner.find(L')'); close != std::wstring_view::npos) {
     if (close + 1 != inner.size()) return std::nullopt;
     inner = inner.substr(0, close);
   }
-  const auto arguments = detail::Arguments(inner);
-  if (arguments.size() != 3 && arguments.size() != 4) return std::nullopt;
+
+  std::wstring_view arguments[4];
+  std::size_t argumentCount = 0;
+  for (std::size_t pos = 0; pos < inner.size();) {
+    while (pos < inner.size() &&
+           (detail::IsSpace(inner[pos]) || inner[pos] == L',' || inner[pos] == L'/')) {
+      ++pos;
+    }
+    const std::size_t start = pos;
+    while (pos < inner.size() &&
+           !(detail::IsSpace(inner[pos]) || inner[pos] == L',' || inner[pos] == L'/')) {
+      ++pos;
+    }
+    if (pos > start) {
+      if (argumentCount >= 4) return std::nullopt;
+      arguments[argumentCount++] = inner.substr(start, pos - start);
+    }
+  }
+  if (argumentCount != 3 && argumentCount != 4) return std::nullopt;
 
   double alpha = 1.0;
-  if (arguments.size() == 4) {
+  if (argumentCount == 4) {
     const auto parsedAlpha = detail::ParseAlpha(arguments[3]);
     if (!parsedAlpha) return std::nullopt;
     alpha = *parsedAlpha;
@@ -282,7 +304,9 @@ inline std::optional<Parsed> Parse(std::wstring_view input) {
   const auto saturation = detail::ParseNumber(arguments[1]);
   const auto lightness = detail::ParseNumber(arguments[2]);
   if (!hue || !saturation || !lightness) return std::nullopt;
-  if (!hue->unit.empty() && hue->unit != L"deg") return std::nullopt;
+  if (!hue->unit.empty() && !detail::EqualsIgnoreCaseAscii(hue->unit, L"deg")) {
+    return std::nullopt;
+  }
   for (const auto* percent : {&*saturation, &*lightness}) {
     if ((!percent->unit.empty() && percent->unit != L"%") || percent->value < 0 ||
         percent->value > 100) {
@@ -291,7 +315,8 @@ inline std::optional<Parsed> Parse(std::wstring_view input) {
   }
   Hsl color;
   color.hue = std::fmod(hue->value, 360.0);
-  if (color.hue < 0) color.hue += 360.0;
+  if (color.hue < 0.0) color.hue += 360.0;
+  if (color.hue >= 360.0 || color.hue == 0.0) color.hue = 0.0;
   color.saturation = saturation->value;
   color.lightness = lightness->value;
   parsed.rgba = detail::FromHsl(color, alpha);
@@ -317,7 +342,11 @@ inline std::wstring FormatRgb(const Rgba& color) {
 }
 
 inline std::wstring FormatHsl(const Hsl& hsl, double alpha) {
-  const std::wstring values = detail::FormatNumber(hsl.hue, 1) + L", " +
+  double hue = std::fmod(hsl.hue, 360.0);
+  if (hue < 0.0) hue += 360.0;
+  hue = std::round(hue * 10.0) / 10.0;
+  if (hue >= 360.0 || hue == 0.0) hue = 0.0;
+  const std::wstring values = detail::FormatNumber(hue, 1) + L", " +
                               detail::FormatNumber(hsl.saturation, 1) + L"%, " +
                               detail::FormatNumber(hsl.lightness, 1) + L"%";
   if (detail::AlphaByte(alpha) == 255) return L"hsl(" + values + L")";

@@ -41,6 +41,13 @@
     data.quicklinksWritable = !settingsPersistenceBlocked_;
     data.settingsWritable = !settingsPersistenceBlocked_;
     data.snippetsMessage = snippetsLoadMessage_;
+    data.reservedShortcuts = {
+        settings_.shortcut,
+        settings_.screenshotFullscreenShortcut,
+        settings_.screenshotRegionShortcut,
+        settings_.recordFullscreenShortcut,
+        settings_.recordRegionShortcut,
+    };
     if (settingsPersistenceBlocked_) {
       data.quicklinksMessage =
           L"settings.json is protected from automatic writes. Quicklink editing is disabled.";
@@ -57,6 +64,7 @@
     const auto expected = snippetsFingerprint_;
     const auto path = SnippetsPath();
     snippetSaveInFlight_ = true;
+    snippetsInFlight_ = pending.snippets;
     if (!launchExecutor_.Submit(
             [this, path, expected,
              snippets = std::move(pending.snippets)](std::stop_token stopToken) {
@@ -71,6 +79,7 @@
               }
             })) {
       snippetSaveInFlight_ = false;
+      snippetsInFlight_.clear();
       return false;
     }
     return true;
@@ -120,38 +129,74 @@
   // Outcome of the last queued snippet save, polled by the open Library
   // Manager so it can replace "Saving..." with the real result.
   std::optional<feathercast::library::OperationResult> snippetSaveOutcome_;
+  // Last confirmed on-disk snippet list, used to roll back in-memory edits if
+  // an async save fails.
+  std::optional<std::vector<feathercast::snippets::Snippet>> snippetsRollback_;
+  std::vector<feathercast::snippets::Snippet> snippetsInFlight_;
 
   void HandleSnippetSaveCompleted(SnippetSaveCompleted completion) {
     snippetSaveInFlight_ = false;
+    auto completedSnippets = std::move(snippetsInFlight_);
+    snippetsInFlight_.clear();
+    bool followUpFailed = false;
     if (completion.result.succeeded) {
       snippetsFingerprint_ = completion.result.fingerprint;
       snippetsWritable_ = true;
       snippetsLoadMessage_.clear();
-      if (!pendingSnippetSave_ && settingsStatus_ &&
-          settingsStatus_->severity == StatusSeverity::Progress &&
-          settingsStatus_->text == L"Saving snippets...") {
-        SetSettingsStatus(StatusSeverity::Success, L"Snippets saved.");
-      }
-      if (!StartNextSnippetSave()) {
-        ReportPersistenceFailure(L"The snippets worker is unavailable.");
+      if (pendingSnippetSave_) {
+        snippetsRollback_ = std::move(completedSnippets);
+        if (!StartNextSnippetSave()) {
+          followUpFailed = true;
+          if (snippetsRollback_) {
+            {
+              std::lock_guard lock(dataMutex_);
+              snippets_ = std::move(*snippetsRollback_);
+            }
+            snippetsRollback_.reset();
+            MarkSearchDataChanged();
+            RequestSearch();
+          }
+          ReportPersistenceFailure(L"The snippets worker is unavailable.");
+        }
+      } else {
+        snippetsRollback_.reset();
+        if (settingsStatus_ &&
+            settingsStatus_->severity == StatusSeverity::Progress &&
+            settingsStatus_->text == L"Saving snippets...") {
+          SetSettingsStatus(StatusSeverity::Success, L"Snippets saved.");
+        }
       }
     } else {
       pendingSnippetSave_.reset();
       snippetsFingerprint_ = completion.result.fingerprint;
       snippetsWritable_ = false;
       snippetsLoadMessage_ = completion.result.message;
+      if (snippetsRollback_) {
+        {
+          std::lock_guard lock(dataMutex_);
+          snippets_ = std::move(*snippetsRollback_);
+        }
+        snippetsRollback_.reset();
+        MarkSearchDataChanged();
+        RequestSearch();
+      }
       ReportPersistenceFailure(
           completion.result.message.empty()
               ? L"Snippets could not be saved."
               : completion.result.message);
     }
     if (!SnippetSaveActive()) {
-      snippetSaveOutcome_ = completion.result.succeeded
-          ? feathercast::library::OperationResult{true, {}}
-          : feathercast::library::OperationResult{
-                false, completion.result.message.empty()
-                           ? L"Snippets could not be saved."
-                           : completion.result.message};
+      if (followUpFailed) {
+        snippetSaveOutcome_ = feathercast::library::OperationResult{
+            false, L"The snippets worker is unavailable."};
+      } else {
+        snippetSaveOutcome_ = completion.result.succeeded
+            ? feathercast::library::OperationResult{true, {}}
+            : feathercast::library::OperationResult{
+                  false, completion.result.message.empty()
+                             ? L"Snippets could not be saved."
+                             : completion.result.message};
+      }
     }
     if (snippetReloadAfterSave_ && !SnippetSaveActive()) {
       snippetReloadAfterSave_ = false;
@@ -181,6 +226,7 @@
                                     : loaded.message);
       return;
     }
+    snippetsRollback_.reset();
     {
       std::lock_guard lock(dataMutex_);
       snippets_ = std::move(loaded.snippets);
@@ -198,13 +244,21 @@
                          : snippetsLoadMessage_};
     }
     for (const auto& item : candidate) if (AutomationKeywordExists(item.keyword)) return {false, L"That keyword is already used by a script or workspace."};
-    {
+    std::vector<feathercast::snippets::Snippet> previousSnippets;
+    if (!snippetsRollback_) {
       std::lock_guard lock(dataMutex_);
-      snippets_ = candidate;
+      previousSnippets = snippets_;
     }
     snippetSaveOutcome_.reset();
     if (!QueueSnippetSave(candidate)) {
       return {false, L"The snippets worker is unavailable."};
+    }
+    if (!snippetsRollback_) {
+      snippetsRollback_ = std::move(previousSnippets);
+    }
+    {
+      std::lock_guard lock(dataMutex_);
+      snippets_ = candidate;
     }
     MarkSearchDataChanged();
     RequestSearch();
@@ -220,10 +274,10 @@
   }
 
   bool AutomationKeywordExists(const std::wstring& keyword) const {
-    const auto normalized = feathercast::library::NormalizeKeyword(keyword);
+    const auto normalized = feathercast::core::Normalize(keyword);
     for (const auto* items : {&settings_.scripts, &settings_.workspaces}) {
       if (std::any_of(items->begin(), items->end(), [&](const auto& item) {
-            return feathercast::library::NormalizeKeyword(item.keyword) == normalized;
+            return feathercast::core::Normalize(item.keyword) == normalized;
           })) return true;
     }
     return false;
@@ -263,7 +317,7 @@
     for (const auto& [unused, alias] : settings_.appAliases) if (keywords.contains(feathercast::core::Normalize(alias))) return {false, L"That keyword is already used by an app alias."};
     {
       std::lock_guard lock(dataMutex_);
-      for (const auto& item : snippets_) if (keywords.contains(feathercast::library::NormalizeKeyword(item.keyword))) return {false, L"That keyword is already used by a snippet."};
+      for (const auto& item : snippets_) if (keywords.contains(feathercast::core::Normalize(item.keyword))) return {false, L"That keyword is already used by a snippet."};
     }
     Settings next = settings_;
     (kind == feathercast::automation::Kind::Script ? next.scripts : next.workspaces) = candidate;

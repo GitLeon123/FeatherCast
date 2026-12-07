@@ -49,6 +49,8 @@ constexpr size_t kMaxNotifications = 100;
 // Only the newest notifications keep their app icon bytes; older rows show a letter badge.
 constexpr size_t kMaxNotificationIcons = 30;
 constexpr size_t kMaxClips = 50;
+constexpr size_t kMaxClipBytes = 64 * 1024;
+constexpr size_t kMaxSmsThreads = 200;
 constexpr long long kQrRefreshMs = 4 * 60 * 1000 + 30 * 1000;
 // How often the pairing screen checks that the PC's addresses are unchanged, and
 // how soon it looks again after finding no network.
@@ -236,6 +238,27 @@ std::wstring SingleLine(std::wstring text) {
   return text;
 }
 
+std::string TruncateUtf8(std::string text, size_t maxBytes) {
+  if (text.size() <= maxBytes) return text;
+  size_t cut = maxBytes;
+  while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) --cut;
+  text.resize(cut);
+  return text;
+}
+
+std::wstring TruncateUtf16(const std::wstring& text, size_t maxUnits) {
+  if (text.size() <= maxUnits) return text;
+  size_t cut = maxUnits;
+  if (cut > 0 && text[cut - 1] >= 0xD800 && text[cut - 1] <= 0xDBFF) --cut;
+  return text.substr(0, cut);
+}
+
+std::wstring FirstCodePoint(const std::wstring& text) {
+  if (text.empty()) return L"?";
+  if (text[0] >= 0xD800 && text[0] <= 0xDBFF && text.size() >= 2) return text.substr(0, 2);
+  return text.substr(0, 1);
+}
+
 D2D1_COLOR_F ToD2D(const theme::Color& color, float alphaScale = 1.0f) {
   return D2D1::ColorF(color.r, color.g, color.b, color.a * alphaScale);
 }
@@ -340,6 +363,7 @@ struct PhoneWindow::Impl : public accessibility::Model {
   bool spatialMotion = true;
   bool controlMotion = true;
   bool closing = false;
+  bool destroying = false;
   bool movingForAnimation = false;
   bool sidebarPositionReady = false;
   int naturalWindowY = 0;
@@ -1193,7 +1217,23 @@ struct PhoneWindow::Impl : public accessibility::Model {
     return summary;
   }
 
+  bool InViewport(float topY, float bottomY) const {
+    return bottomY > kHeaderHeight && topY < kHeaderHeight + viewportHeight;
+  }
+
   float DrawNotificationRow(const D2D1_RECT_F& row, NotificationItem& item, int index) {
+    const float by = row.top + 20.0f;
+    if (!InViewport(row.top, row.bottom)) {
+      Hit& copyHit = AddHit({row.right - 82.0f, by, row.right - 50.0f, by + 32.0f},
+                            Action::CopyNotification, index, item.info.key,
+                            L"Copy notification text");
+      copyHit.clickable = false;
+      Hit& dismissHit = AddHit({row.right - 44.0f, by, row.right - 12.0f, by + 32.0f},
+                               Action::DismissNotification, index, item.info.key,
+                               L"Dismiss notification");
+      dismissHit.clickable = false;
+      return row.bottom - row.top;
+    }
     const bool hover = Hovered(row);
     if (Pressed(row)) {
       Fill(row, ToD2D(theme.surfaceHover, 0.8f), theme.rowRadius);
@@ -1214,8 +1254,7 @@ struct PhoneWindow::Impl : public accessibility::Model {
     } else {
       Fill(iconRect, ToD2D(accent, 0.22f), 18.0f);
       const std::wstring appName = Widen(item.info.appName);
-      const std::wstring letter = appName.empty() ? L"?" : appName.substr(0, 1);
-      Text(letter, iconRect, stepFormat.Get(), TextPrimary());
+      Text(FirstCodePoint(appName), iconRect, stepFormat.Get(), TextPrimary());
     }
     const float textLeft = row.left + 64.0f;
     const float textRight = row.right - 90.0f;
@@ -1228,7 +1267,6 @@ struct PhoneWindow::Impl : public accessibility::Model {
          headingFormat.Get(), TextPrimary());
     Text(SingleLine(Widen(item.info.text)), {textLeft, row.top + 46.0f, textRight, row.top + 66.0f},
          bodyFormat.Get(), TextMuted());
-    const float by = row.top + 20.0f;
     const std::wstring summary = NotificationSummary(item.info);
     IconButton({row.right - 82.0f, by, row.right - 50.0f, by + 32.0f}, kGlyphCopy,
                Action::CopyNotification, item.info.key, index, L"Copy notification text",
@@ -1423,6 +1461,13 @@ struct PhoneWindow::Impl : public accessibility::Model {
       if (y - start > 20000.0f) break;
       const auto& thread = smsThreads[i];
       const D2D1_RECT_F row{left, y, right, y + 64.0f};
+      if (!InViewport(row.top, row.bottom)) {
+        Hit& hit = AddHit(row, Action::OpenSmsThread, static_cast<int>(i), thread.thread,
+                          L"Conversation", Role::Row);
+        hit.clickable = false;
+        y += 68.0f;
+        continue;
+      }
       if (Pressed(row)) {
         Fill(row, ToD2D(theme.surfaceHover, 0.8f), theme.rowRadius);
       } else if (Hovered(row)) {
@@ -1431,7 +1476,7 @@ struct PhoneWindow::Impl : public accessibility::Model {
       const std::wstring name = Widen(thread.name.empty() ? thread.address : thread.name);
       const D2D1_RECT_F badge{left + 14.0f, y + 14.0f, left + 50.0f, y + 50.0f};
       Fill(badge, ToD2D(accent, thread.unread ? 0.5f : 0.22f), 18.0f);
-      Text(name.empty() ? L"?" : name.substr(0, 1), badge, stepFormat.Get(), TextPrimary());
+      Text(FirstCodePoint(name), badge, stepFormat.Get(), TextPrimary());
       Text(name, {left + 64.0f, y + 10.0f, right - 120.0f, y + 32.0f}, headingFormat.Get(),
            TextPrimary());
       Text(FormatTime(thread.time), {right - 116.0f, y + 10.0f, right - 12.0f, y + 32.0f},
@@ -1450,6 +1495,12 @@ struct PhoneWindow::Impl : public accessibility::Model {
 
   float DrawClipRow(float left, float right, float y, const ClipItem& clip, int index) {
     const D2D1_RECT_F row{left, y, right, y + 76.0f};
+    if (!InViewport(row.top, row.bottom)) {
+      Hit& hit = AddHit({right - 48, y + 22, right - 14, y + 54}, Action::CopyClip, index, {},
+                        L"Copy clipboard item");
+      hit.clickable = false;
+      return 84.0f;
+    }
     Card(row);
     if (Pressed(row)) {
       Fill(row, ToD2D(theme.surfaceHover, 0.7f), theme.settingsRadius + 2.0f);
@@ -1462,11 +1513,11 @@ struct PhoneWindow::Impl : public accessibility::Model {
     const std::wstring text = Widen(clip.text);
     target->PushAxisAlignedClip({left + 16, y + 26, right - 60, y + 70},
                                 D2D1_ANTIALIAS_MODE_ALIASED);
-    Text(text.substr(0, 600), {left + 16, y + 28, right - 60, y + 120}, bodyWrapFormat.Get(),
+    Text(TruncateUtf16(text, 600), {left + 16, y + 28, right - 60, y + 120}, bodyWrapFormat.Get(),
          TextPrimary());
     target->PopAxisAlignedClip();
     AddHit(row, Action::CopyClip, index, {}, {}, Role::Row).focusable = false;
-    std::wstring preview = SingleLine(text.substr(0, 120));
+    std::wstring preview = SingleLine(TruncateUtf16(text, 120));
     IconButton({right - 48, y + 22, right - 14, y + 54}, kGlyphCopy, Action::CopyClip, {},
                index, L"Copy clipboard item", preview);
     return 84.0f;
@@ -1548,11 +1599,15 @@ struct PhoneWindow::Impl : public accessibility::Model {
       const float px = left + static_cast<float>(column) * (tileSize + gap);
       const float py = y + static_cast<float>(rowIndex) * (tileSize + gap);
       const D2D1_RECT_F rect{px, py, px + tileSize, py + tileSize};
+      if (!InViewport(rect.top, rect.bottom)) {
+        Hit& hit = AddHit(rect, Action::OpenPhoto, static_cast<int>(i), photo.info.id,
+                          L"Photo", Role::Row);
+        hit.clickable = false;
+        continue;
+      }
       Fill(rect, ToD2D(theme.surfaceHover, 0.5f), 8.0f);
       // Decode lazily as tiles scroll into view instead of the whole grid at once.
-      const bool visible = rect.bottom > kHeaderHeight &&
-                           rect.top < kHeaderHeight + viewportHeight;
-      if (visible && !photo.thumb && !photo.thumbFailed && !photo.info.thumbJpeg.empty()) {
+      if (!photo.thumb && !photo.thumbFailed && !photo.info.thumbJpeg.empty()) {
         photo.thumb = DecodeImage(photo.info.thumbJpeg, kPhotoDecodeEdge);
         photo.thumbFailed = !photo.thumb;
       }
@@ -1950,12 +2005,16 @@ struct PhoneWindow::Impl : public accessibility::Model {
   // the cached install URL and pairing code point at an address that is gone.
   bool RefreshNetwork() {
     networkCheckedAt = NowMs();
-    std::string url = callbacks.apkUrl ? callbacks.apkUrl() : std::string{};
-    std::string key = url;
-    for (const auto& address : phone::LocalNetworkAddresses()) key += "|" + address;
-    if (key == networkKey) return false;
+    const auto addresses = phone::LocalNetworkAddresses();
+    std::string key;
+    for (const auto& address : addresses) {
+      if (!key.empty()) key.push_back('|');
+      key += address;
+    }
+    if (key == networkKey && (addresses.empty() || !apkUrl.empty())) return false;
     networkKey = std::move(key);
-    apkUrl = std::move(url);
+    apkUrl = addresses.empty() ? std::string{}
+                               : (callbacks.apkUrl ? callbacks.apkUrl() : std::string{});
     pairingUri.clear();
     pairingUnavailable = false;
     return true;
@@ -2144,6 +2203,9 @@ struct PhoneWindow::Impl : public accessibility::Model {
   // A toast with an action stays longer so there is time to use it.
   void ShowToast(std::wstring text, std::wstring actionLabel = {},
                  std::function<void()> run = {}) {
+    // Do not stash toasts while the window is closed; otherwise a stale toast
+    // would flash hours later when the window is reopened.
+    if (!hwnd) return;
     const bool replacing = !toast.empty();
     toast = std::move(text);
     toastRun = std::move(run);
@@ -2352,8 +2414,11 @@ struct PhoneWindow::Impl : public accessibility::Model {
     photoBrush.Reset();
     textLayouts.Clear();
     notifications.clear();
+    notifications.shrink_to_fit();
     photos.clear();
+    photos.shrink_to_fit();
     clips.clear();
+    clips.shrink_to_fit();
     battery = -1;
     deviceName.clear();
     dataDeviceId.clear();
@@ -2363,13 +2428,17 @@ struct PhoneWindow::Impl : public accessibility::Model {
     photosAccess.clear();
     photosError.clear();
     features.clear();
+    features.shrink_to_fit();
     ringing = false;
     media = {};
+    phone::Bytes().swap(media.artJpeg);
     mediaArt.Reset();
     smsThreads.clear();
+    smsThreads.shrink_to_fit();
     smsRequested = false;
     smsLoaded = false;
     transfers.clear();
+    transfers.shrink_to_fit();
   }
 
   void EndTransfer(const std::string& id) {
@@ -2899,6 +2968,10 @@ struct PhoneWindow::Impl : public accessibility::Model {
         windowOffset.Snap(0.0);
         ReleaseWindowResources();
         hwnd = nullptr;
+        if (!destroying && callbacks.onClosed) {
+          auto cb = callbacks.onClosed;
+          cb();
+        }
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -3048,6 +3121,7 @@ struct PhoneWindow::Impl : public accessibility::Model {
       }
       case EventKind::SmsThreads:
         smsThreads = event.smsThreads;
+        if (smsThreads.size() > kMaxSmsThreads) smsThreads.resize(kMaxSmsThreads);
         smsLoaded = true;
         break;
       case EventKind::SmsReceived:
@@ -3057,6 +3131,7 @@ struct PhoneWindow::Impl : public accessibility::Model {
           auto item = incoming;
           item.unread = true;
           smsThreads.insert(smsThreads.begin(), std::move(item));
+          if (smsThreads.size() > kMaxSmsThreads) smsThreads.resize(kMaxSmsThreads);
         }
         break;
       case EventKind::TransferProgress: {
@@ -3100,9 +3175,12 @@ struct PhoneWindow::Impl : public accessibility::Model {
         notifications.clear();
         break;
       case EventKind::Clipboard:
-        if (!event.text.empty() && (clips.empty() || clips.front().text != event.text)) {
-          clips.push_front(ClipItem{event.text, NowMs()});
-          while (clips.size() > kMaxClips) clips.pop_back();
+        if (!event.text.empty()) {
+          std::string capped = TruncateUtf8(event.text, kMaxClipBytes);
+          if (!capped.empty() && (clips.empty() || clips.front().text != capped)) {
+            clips.push_front(ClipItem{std::move(capped), NowMs()});
+            while (clips.size() > kMaxClips) clips.pop_back();
+          }
         }
         break;
       case EventKind::PhotoList: {
@@ -3195,6 +3273,7 @@ struct PhoneWindow::Impl : public accessibility::Model {
 PhoneWindow::PhoneWindow() : impl_(std::make_unique<Impl>()) {}
 
 PhoneWindow::~PhoneWindow() {
+  impl_->destroying = true;
   if (impl_->hwnd) DestroyWindow(impl_->hwnd);
 }
 

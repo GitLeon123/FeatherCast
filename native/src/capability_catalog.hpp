@@ -26,6 +26,7 @@ enum class EmptyStateAction {
 };
 
 const std::vector<CapabilityDescriptor>& Catalog();
+void FreeCapabilityMemory();
 std::vector<const CapabilityDescriptor*> Search(const std::wstring& query);
 app::DisplayItem Display(const CapabilityDescriptor& descriptor);
 app::DisplayItem EmptyStateDisplay(EmptyStateAction action);

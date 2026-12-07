@@ -160,8 +160,8 @@ bool MatchesFeatureQueryItem(const FeatureQuery& query,
 bool MatchesPhoneSuggestion(const FeatureQuery& query,
                             const app::DisplayItem& item) {
   static const std::vector<std::wstring> kNoAliases;
-  return MatchesFeatureQueryItem(query, item.commandKeywords, item.commandName,
-                                 kNoAliases);
+  return MatchesFeatureQueryItem(query, item.CommandKeywords(),
+                                 item.CommandName(), kNoAliases);
 }
 
 struct PreparedViewCache {
@@ -260,27 +260,33 @@ bool MatchesPhoneSuggestion(const std::wstring& query,
   return MatchesPhoneSuggestion(FeatureQuery(query), item);
 }
 
+void ClearIdleCaches() {
+  ClearBrowseViewCacheIfNeeded(app::BrowseView::None);
+}
+
 namespace {
 
 DisplayItem CalculatorDisplay(const calculator::Result& calculation) {
   DisplayItem item;
-  item.isCalculator = true;
-  item.calculationExpression = calculation.expression;
-  item.calculationResult = calculation.display;
+  auto& calc = item.MutableCalculation();
+  calc.isConversion = false;
+  calc.expression = calculation.expression;
+  calc.result = calculation.display;
+  calc.keywords = {L"calculator", L"calc", calculation.expression,
+                   calculation.display};
   item.commandDetail = L"Calculator result - " + calculation.expression;
-  item.commandKeywords = {L"calculator", L"calc", calculation.expression,
-                          calculation.display};
   return item;
 }
 
 DisplayItem ConversionDisplay(const converter::Result& conversion) {
   DisplayItem item;
-  item.isConversion = true;
-  item.calculationExpression = conversion.expression;
-  item.calculationResult = conversion.display;
+  auto& calc = item.MutableCalculation();
+  calc.isConversion = true;
+  calc.expression = conversion.expression;
+  calc.result = conversion.display;
+  calc.keywords = {L"convert", L"conversion", conversion.expression,
+                   conversion.display};
   item.commandDetail = L"Conversion - " + conversion.expression;
-  item.commandKeywords = {L"convert", L"conversion", conversion.expression,
-                          conversion.display};
   return item;
 }
 
@@ -310,12 +316,11 @@ DisplayItem WebSearchDisplay(const std::wstring& keyword,
   const std::wstring url = web_search::ExpandTemplate(
       engineTemplate, extensions::Utf8ToWide(UrlEncode(terms)));
   DisplayItem item;
-  item.isWebSearch = true;
-  item.webSearchUrl = url;
-  item.webSearchLabel = L"Search " + web_search::EngineName(keyword, engineTemplate) +
-                        L" for “" + terms + L"”";
+  auto& web = item.MutableWebSearch();
+  web.url = url;
+  web.label = L"Search " + web_search::EngineName(keyword, engineTemplate) +
+              L" for “" + terms + L"”";
   item.commandDetail = url;
-  item.commandKeywords = {L"web", L"search", keyword, terms};
   return item;
 }
 
@@ -345,54 +350,49 @@ std::optional<DisplayItem> WebSearchFallback(const QueryRequest& request,
 
 DisplayItem RunCommandDisplay(const run_command::Command& command) {
   DisplayItem item;
-  item.isRunCommand = true;
-  item.runCommand = command;
+  auto& run = item.MutableRunCommandPayload();
+  run.command = command;
+  run.keywords = {L"run", L"command", L"shell", L"url",
+                  command.input, command.target};
   item.commandDetail = command.detail;
-  item.commandKeywords = {L"run", L"command", L"shell", L"url",
-                          command.input, command.target};
   return item;
 }
 
 DisplayItem SymbolDisplay(const symbols::Symbol& symbol) {
   DisplayItem item;
-  item.isSymbol = true;
-  item.symbol = symbol;
+  auto& sym = item.MutableSymbolPayload();
+  sym.symbol = symbol;
+  sym.keywords = symbol.keywords;
+  sym.keywords.push_back(symbol.label);
+  sym.keywords.push_back(symbol.value);
   item.commandDetail = L"Symbol - " + symbol.value;
-  item.commandKeywords = symbol.keywords;
-  item.commandKeywords.push_back(symbol.label);
-  item.commandKeywords.push_back(symbol.value);
   return item;
 }
 
 DisplayItem UtilityDisplay(const clock_utilities::Result& utility,
                            UtilityKind kind) {
   DisplayItem item;
-  item.utility = UtilityResult{kind, utility.stableId, utility.title,
-                               utility.value, utility.keywords};
+  item.MutableUtility() = UtilityResult{kind, utility.stableId, utility.title,
+                                        utility.value, utility.keywords};
   item.commandDetail = L"Local utility - " + utility.value;
-  item.commandKeywords = utility.keywords;
-  item.commandKeywords.push_back(utility.value);
   return item;
 }
 
 DisplayItem TextUtilityDisplay(const text_utilities::Result& result) {
   DisplayItem item;
-  item.utility = UtilityResult{UtilityKind::Text, result.stableId, result.title,
-                               result.value, result.keywords, result.detail,
-                               std::nullopt};
+  item.MutableUtility() =
+      UtilityResult{UtilityKind::Text, result.stableId, result.title,
+                    result.value, result.keywords, result.detail, std::nullopt};
   item.commandDetail = result.detail;
-  item.commandKeywords = result.keywords;
   return item;
 }
 
 DisplayItem ColorDisplay(const color_utilities::Result& result) {
   DisplayItem item;
-  item.utility = UtilityResult{UtilityKind::Color, result.stableId, result.title,
-                               result.value, result.keywords, result.detail,
-                               result.swatch};
+  item.MutableUtility() =
+      UtilityResult{UtilityKind::Color, result.stableId, result.title,
+                    result.value, result.keywords, result.detail, result.swatch};
   item.commandDetail = result.detail;
-  item.commandKeywords = result.keywords;
-  item.commandKeywords.push_back(result.value);
   return item;
 }
 
@@ -404,34 +404,31 @@ UtilityKind UtilityKindFor(const std::wstring& stableId) {
 }
 
 bool IsPlainApp(const DisplayItem& item) {
-  return !item.isWindow && !item.isCommand && !item.isAction &&
-         !item.isExtension && !item.isSnippet && !item.isClipboard &&
-         !item.isCalculator && !item.isConversion && !item.isWebSearch &&
-         !item.isRunCommand && !item.isSymbol && !item.isCapability &&
-         !item.utility;
+  return item.IsApp();
 }
 
 bool IsLaunchableApp(const DisplayItem& item) {
-  return IsPlainApp(item) && item.app.source != L"file" &&
-         item.app.source != L"system-folder" &&
-         item.app.source != L"windows-settings";
+  const auto* app = item.TryApp();
+  return app && app->source != L"file" &&
+         app->source != L"system-folder" &&
+         app->source != L"windows-settings";
 }
 
 bool MatchesScope(const DisplayItem& item, search_scope::Scope scope) {
-  const bool plainApp = IsPlainApp(item);
+  const auto* app = item.TryApp();
   switch (scope) {
     case search_scope::Scope::All: return true;
     case search_scope::Scope::Apps: return IsLaunchableApp(item);
     case search_scope::Scope::Games:
-      return plainApp && item.app.isGame;
-    case search_scope::Scope::Windows: return item.isWindow;
+      return app && app->isGame;
+    case search_scope::Scope::Windows: return item.IsWindow();
     case search_scope::Scope::Files:
-      return plainApp && item.app.source == L"file";
-    case search_scope::Scope::Commands: return item.isCommand;
-    case search_scope::Scope::Clipboard: return item.isClipboard;
-    case search_scope::Scope::Snippets: return item.isSnippet;
+      return app && app->source == L"file";
+    case search_scope::Scope::Commands: return item.IsCommand();
+    case search_scope::Scope::Clipboard: return item.IsClipboard();
+    case search_scope::Scope::Snippets: return item.IsSnippet();
     case search_scope::Scope::Settings:
-      return plainApp && item.app.source == L"windows-settings";
+      return app && app->source == L"windows-settings";
   }
   return false;
 }
@@ -454,14 +451,14 @@ std::wstring ScopeTitle(search_scope::Scope scope, bool empty) {
 
 DisplayItem ScopeSuggestion(const search_scope::Descriptor& descriptor) {
   DisplayItem item;
-  item.isCapability = true;
-  item.capability.stableId = L"scope:" + std::wstring(descriptor.token);
-  item.capability.category = L"SEARCH SCOPES";
-  item.capability.title = std::wstring(descriptor.token) + L" — " +
-                          std::wstring(descriptor.label);
-  item.capability.summary = std::wstring(descriptor.detail);
-  item.capability.action.kind = CapabilityActionKind::SeedQuery;
-  item.capability.action.query = std::wstring(descriptor.token) + L" ";
+  auto& capability = item.MutableCapability();
+  capability.stableId = L"scope:" + std::wstring(descriptor.token);
+  capability.category = L"SEARCH SCOPES";
+  capability.title = std::wstring(descriptor.token) + L" — " +
+                     std::wstring(descriptor.label);
+  capability.summary = std::wstring(descriptor.detail);
+  capability.action.kind = CapabilityActionKind::SeedQuery;
+  capability.action.query = std::wstring(descriptor.token) + L" ";
   return item;
 }
 
@@ -499,6 +496,18 @@ app::ResultsCollection ComputeResults(const app::QueryRequest& request) {
     for (const auto& item : items) {
       if (output.size() >= limit) break;
       appendUnique(item, output);
+    }
+    return output;
+  };
+  auto takeIndices = [&](const std::vector<std::uint32_t>& indices,
+                         std::size_t limit = SIZE_MAX) {
+    std::vector<DisplayItem> output;
+    output.reserve(std::min(indices.size(), limit));
+    for (const auto index : indices) {
+      if (output.size() >= limit) break;
+      if (index < snapshot->pool.size()) {
+        appendUnique(snapshot->pool[index], output);
+      }
     }
     return output;
   };
@@ -552,12 +561,12 @@ app::ResultsCollection ComputeResults(const app::QueryRequest& request) {
         core::SearchItem searchItem;
         searchItem.id = item.Key();
         searchItem.kind = L"timer";
-        if (item.commandKeywords.empty()) {
+        const auto& keywords = item.CommandKeywords();
+        if (keywords.empty()) {
           searchItem.name = item.Name();
         } else {
-          searchItem.name = item.commandKeywords.front();
-          searchItem.keywords.assign(item.commandKeywords.begin() + 1,
-                                     item.commandKeywords.end());
+          searchItem.name = keywords.front();
+          searchItem.keywords.assign(keywords.begin() + 1, keywords.end());
         }
         searchItems.push_back(std::move(searchItem));
       }
@@ -578,8 +587,9 @@ app::ResultsCollection ComputeResults(const app::QueryRequest& request) {
         searchItem.id = item.Key();
         searchItem.kind = L"phone";
         searchItem.source = L"phone";
-        searchItem.name = item.phone.title;
-        searchItem.keywords = {item.phone.text, item.phone.appName};
+        const auto& phone = item.Phone();
+        searchItem.name = phone.title;
+        searchItem.keywords = {phone.text, phone.appName};
         searchItems.push_back(std::move(searchItem));
       }
       const auto order = core::Search(request.query, searchItems);
@@ -590,14 +600,23 @@ app::ResultsCollection ComputeResults(const app::QueryRequest& request) {
     }
   } else if (request.browseView == BrowseView::Clipboard) {
     if (request.empty) {
-      addSection(L"Clipboard History", take(snapshot->clipboardItems));
+      addSection(L"Clipboard History", takeIndices(snapshot->clipboardItems));
     } else {
       const auto order =
           SearchCachedBrowseItems(request, snapshot->clipboardSearchItems);
       std::vector<DisplayItem> hits;
       hits.reserve(order.size());
-      for (const auto index : order) hits.push_back(snapshot->clipboardItems[index]);
-      std::stable_partition(hits.begin(), hits.end(), [](const auto& item) { return item.clipboard.pinned; });
+      for (const auto index : order) {
+        if (index < snapshot->clipboardItems.size()) {
+          const auto poolIndex = snapshot->clipboardItems[index];
+          if (poolIndex < snapshot->pool.size()) {
+            hits.push_back(snapshot->pool[poolIndex]);
+          }
+        }
+      }
+      std::stable_partition(hits.begin(), hits.end(), [](const auto& item) {
+        return item.Clipboard().pinned;
+      });
       addSection(L"Clipboard History", take(hits));
     }
   } else if (request.browseView == BrowseView::Emoji) {
@@ -608,13 +627,20 @@ app::ResultsCollection ComputeResults(const app::QueryRequest& request) {
     addSection(L"Emoji", take(items));
   } else if (request.browseView == BrowseView::Games) {
     if (request.empty) {
-      addSection(L"Games", take(snapshot->gameItems));
+      addSection(L"Games", takeIndices(snapshot->gameItems));
     } else {
       const auto order =
           SearchCachedBrowseItems(request, snapshot->gameSearchItems);
       std::vector<DisplayItem> hits;
       hits.reserve(order.size());
-      for (const auto index : order) hits.push_back(snapshot->gameItems[index]);
+      for (const auto index : order) {
+        if (index < snapshot->gameItems.size()) {
+          const auto poolIndex = snapshot->gameItems[index];
+          if (poolIndex < snapshot->pool.size()) {
+            hits.push_back(snapshot->pool[poolIndex]);
+          }
+        }
+      }
       addSection(L"Games", take(hits));
     }
   } else if (request.browseView == BrowseView::Capabilities) {
@@ -659,8 +685,8 @@ app::ResultsCollection ComputeResults(const app::QueryRequest& request) {
       }
       if (request.scope == search_scope::Scope::Files) {
         std::sort(hits.begin(), hits.end(), [&](const auto left, const auto right) {
-          return snapshot->pool[left].app.fileLastWriteTime >
-                 snapshot->pool[right].app.fileLastWriteTime;
+          return snapshot->pool[left].App().fileLastWriteTime >
+                 snapshot->pool[right].App().fileLastWriteTime;
         });
       }
     } else {
@@ -687,11 +713,12 @@ app::ResultsCollection ComputeResults(const app::QueryRequest& request) {
     if (hits.empty() && request.offerFileRecovery &&
         request.scope == search_scope::Scope::Files) {
       DisplayItem recovery;
-      recovery.settingId = request.fileIndexLimitReached
+      auto& setting = recovery.MutableSetting();
+      setting.settingId = request.fileIndexLimitReached
           ? L"privacy.file-limit.up" : L"privacy.file-index";
-      recovery.commandName = !request.fileIndexingEnabled ? L"Set Up File Search"
+      setting.name = !request.fileIndexingEnabled ? L"Set Up File Search"
           : request.fileIndexLimitReached ? L"Review File Index Limit"
-                                         : L"Review Indexed Folders";
+                                          : L"Review Indexed Folders";
       recovery.commandDetail = !request.fileIndexingEnabled
           ? L"Choose folders and enable local indexing in Privacy settings"
           : request.fileIndexLimitReached
@@ -703,18 +730,23 @@ app::ResultsCollection ComputeResults(const app::QueryRequest& request) {
     }
   } else if (request.empty) {
     addSection(L"Incoming Call", take(request.phoneCallItems));
-    // pinned/recent are intentionally generic DisplayItem buckets. The
-    // snapshot builder resolves stable invocation keys and supplies them in
-    // deterministic settings order; take() removes overlap between favorites,
-    // recents, and the type-specific sections that follow.
-    addSection(L"Favorites", take(snapshot->pinned, 5));
-    addSection(L"Recent", take(snapshot->recent, 5));
+    // pinned/recent are generic pool index buckets. The snapshot builder
+    // resolves stable invocation keys and supplies them in deterministic
+    // settings order; takeIndices() removes overlap between favorites, recents,
+    // and the type-specific sections that follow.
+    addSection(L"Favorites", takeIndices(snapshot->pinned, 5));
+    addSection(L"Recent", takeIndices(snapshot->recent, 5));
     std::vector<DisplayItem> appSuggestions;
-    for (const auto& item : snapshot->appItems) {
-      if (IsLaunchableApp(item)) appSuggestions.push_back(item);
+    appSuggestions.reserve(5);
+    for (const auto index : snapshot->appItems) {
+      if (appSuggestions.size() >= 5) break;
+      if (index < snapshot->pool.size() &&
+          IsLaunchableApp(snapshot->pool[index])) {
+        appendUnique(snapshot->pool[index], appSuggestions);
+      }
     }
-    addSection(L"Apps", take(appSuggestions, 5));
-    addSection(L"Open windows", take(snapshot->windowItems, 5));
+    addSection(L"Apps", std::move(appSuggestions));
+    addSection(L"Open windows", takeIndices(snapshot->windowItems, 5));
     addSection(L"More tools",
                take({capabilities::EmptyStateDisplay(
                          capabilities::EmptyStateAction::MoreTools)},
@@ -742,9 +774,8 @@ app::ResultsCollection ComputeResults(const app::QueryRequest& request) {
       std::vector<DisplayItem> aliasInvocations;
       for (std::size_t index = 0; index < snapshot->searchItems.size(); ++index) {
         if ((index & 255u) == 0 && cancelled()) return result;
-        const auto& aliases = snapshot->searchItems[index].normalizedAliases;
-        if (!snapshot->pool[index].isClipboard &&
-            std::find(aliases.begin(), aliases.end(), explicitQuery) != aliases.end()) {
+        if (!snapshot->pool[index].IsClipboard() &&
+            snapshot->searchItems[index].HasExactAlias(explicitQuery)) {
           aliasInvocations.push_back(snapshot->pool[index]);
         }
       }
@@ -791,8 +822,9 @@ app::ResultsCollection ComputeResults(const app::QueryRequest& request) {
       }
       if (const auto timer = timers::Parse(request.query)) {
         DisplayItem item;
-        item.timerRequest = *timer;
-        item.commandName = timer->action == timers::Action::Create ? L"Start timer: " + timer->name : L"Enter a timer duration";
+        auto& payload = item.MutableTimer();
+        payload.request = *timer;
+        payload.name = timer->action == timers::Action::Create ? L"Start timer: " + timer->name : L"Enter a timer duration";
         item.commandDetail = timer->action == timers::Action::Create ? timers::Format(timer->duration) : L"Use positive h, m, s values. Example: timer 1h 30m Tea";
         addSection(L"Timer", take({item}));
       }
@@ -808,8 +840,9 @@ app::ResultsCollection ComputeResults(const app::QueryRequest& request) {
             continue;
           }
           DisplayItem item;
-          item.settingId = descriptor.stableId;
-          item.commandName = descriptor.label;
+          auto& setting = item.MutableSetting();
+          setting.settingId = descriptor.stableId;
+          setting.name = descriptor.label;
           item.commandDetail = L"FeatherCast Settings - " + std::wstring(descriptor.description);
           settingMatches.push_back(std::move(item));
           if (settingMatches.size() == 6) break;
@@ -921,25 +954,20 @@ app::ResultsCollection ComputeResults(const app::QueryRequest& request) {
         const auto index = matches[position].index;
         const auto& item = snapshot->pool[index];
         // Clipboard history stays private to its own view and scope.
-        if (item.isClipboard) continue;
+        if (item.IsClipboard()) continue;
         const auto& prepared = snapshot->searchItems[index];
         bool isExactAlias = false;
-        if (checkAliases && !prepared.normalizedAliases.empty()) {
-          isExactAlias =
-              std::find(prepared.normalizedAliases.begin(),
-                        prepared.normalizedAliases.end(), normalizedQuery) !=
-              prepared.normalizedAliases.end();
-          if (isExactAlias) explicitMatches.push_back(position);
+        if (checkAliases && prepared.HasExactAlias(normalizedQuery)) {
+          isExactAlias = true;
+          explicitMatches.push_back(position);
         }
+        const auto* app = item.TryApp();
         // Commands and Windows settings only show up for a near-complete match.
         // The windows-settings source includes classic/advanced settings too.
-        if (item.isCommand || item.app.source == L"windows-settings") {
+        if (item.IsCommand() || (app && app->source == L"windows-settings")) {
           if (!isExactAlias) {
-            if (!checkAliases && !prepared.normalizedAliases.empty()) {
-              isExactAlias =
-                  std::find(prepared.normalizedAliases.begin(),
-                            prepared.normalizedAliases.end(), normalizedQuery) !=
-                  prepared.normalizedAliases.end();
+            if (!checkAliases && prepared.HasExactAlias(normalizedQuery)) {
+              isExactAlias = true;
             }
             if (!isExactAlias) {
               if (!featureEligible) continue;
@@ -955,7 +983,7 @@ app::ResultsCollection ComputeResults(const app::QueryRequest& request) {
           hasBestHit = true;
           bestHitPos = position;
         }
-        if (prepared.normalizedName == normalizedQuery &&
+        if (prepared.NormalizedName() == normalizedQuery &&
             (!hasExactName || better(position, bestExactNamePos))) {
           hasExactName = true;
           bestExactNamePos = position;
@@ -966,25 +994,25 @@ app::ResultsCollection ComputeResults(const app::QueryRequest& request) {
           hasPreferred = true;
           bestPreferredPos = position;
         }
-        if (item.isSnippet) {
+        if (item.IsSnippet()) {
           snippets.push_back(position);
-        } else if (item.isCommand) {
+        } else if (item.IsCommand()) {
           commands.push_back(position);
-        } else if (item.isWindow) {
+        } else if (item.IsWindow()) {
           windows.push_back(position);
         } else if (IsLaunchableApp(item)) {
-          if (item.app.isGame) {
+          if (app->isGame) {
             games.push_back(position);
           } else {
             apps.push_back(position);
           }
-        } else if (item.app.source == L"file") {
+        } else if (app && app->source == L"file") {
           files.push_back(position);
-        } else if (item.app.source == L"system-folder") {
+        } else if (app && app->source == L"system-folder") {
           systemFolders.push_back(position);
-        } else if (item.app.source == L"windows-settings") {
+        } else if (app && app->source == L"windows-settings") {
           windowsSettings.push_back(position);
-        } else if (IsPlainApp(item)) {
+        } else if (app) {
           system.push_back(position);
         } else {
           other.push_back(position);
@@ -1003,7 +1031,7 @@ app::ResultsCollection ComputeResults(const app::QueryRequest& request) {
       const auto& queryWords = featureQuery.words;
       const bool strongAppMatch =
           !apps.empty() && !queryWords.empty() &&
-          matchedPrepared(best(apps)).normalizedName.starts_with(
+          matchedPrepared(best(apps)).NormalizedName().starts_with(
               queryWords.front());
 
       // An open window whose title or process name starts with the whole
@@ -1014,9 +1042,13 @@ app::ResultsCollection ComputeResults(const app::QueryRequest& request) {
         strongWindowMatch = std::any_of(
             windows.begin(), windows.end(), [&](const std::size_t position) {
               const auto& prepared = matchedPrepared(position);
-              std::wstring process = core::Normalize(prepared.item.processName);
+              const auto& windowItem = matchedItem(position);
+              std::wstring process = core::Normalize(
+                  !windowItem.Window().processName.empty()
+                      ? windowItem.Window().processName
+                      : prepared.item.processName);
               if (process.ends_with(L".exe")) process.resize(process.size() - 4);
-              return prepared.normalizedName.starts_with(featureQuery.joined) ||
+              return prepared.NormalizedName().starts_with(featureQuery.joined) ||
                      process.starts_with(featureQuery.joined);
             });
       }
@@ -1029,7 +1061,7 @@ app::ResultsCollection ComputeResults(const app::QueryRequest& request) {
       }
       if (explicitMatches.empty() && !commands.empty()) {
         const auto command = best(commands);
-        const auto& name = matchedPrepared(command).normalizedName;
+        const auto& name = matchedPrepared(command).NormalizedName();
         if (name == normalizedQuery ||
             (!strongAppMatch && normalizedQuery.size() >= 3 && name.starts_with(normalizedQuery))) {
           explicitMatches.push_back(command);
@@ -1082,9 +1114,9 @@ app::ResultsCollection ComputeResults(const app::QueryRequest& request) {
       }
       if (hidden > 0) {
         DisplayItem expander;
-        expander.isSectionExpander = true;
-        expander.sectionTitle = section.title;
-        expander.hiddenResultCount = hidden;
+        auto& exp = expander.MutableSectionExpander();
+        exp.sectionTitle = section.title;
+        exp.hiddenResultCount = hidden;
         section.items.push_back(std::move(expander));
       }
     }

@@ -124,6 +124,10 @@ void TestCrypto() {
   assert(HexEncode(okm) ==
          "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf"
          "34007208d5b887185865");
+  // RFC 5869 rejects lengths over 255 * HashLen and returns empty for 0.
+  assert(crypto::Hkdf(Bytes(22, 0x0b), Hex("000102030405060708090a0b0c"), "info", 0).empty());
+  assert(crypto::Hkdf(Bytes(22, 0x0b), Hex("000102030405060708090a0b0c"), "info", 255 * 32 + 1)
+             .empty());
 
   // AES-256-GCM, NIST test vector (key/iv all zero, 16 zero bytes).
   const auto sealed = crypto::AesGcmEncrypt(Bytes(32, 0), Bytes(12, 0), Bytes(16, 0));
@@ -783,6 +787,14 @@ void TestServiceEndToEnd() {
     assert(nextStart && nextStart->json.find(nextId) != std::string::npos);
     service.StopScreen();
     assert(phone.ReadSealed());
+    // After going idle, screenSendThread_ exits and respawns cleanly on the next start.
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    const auto respawnId = service.StartScreen();
+    assert(!respawnId.empty() && respawnId != nextId);
+    const auto respawnStart = phone.ReadSealed();
+    assert(respawnStart && respawnStart->json.find(respawnId) != std::string::npos);
+    service.StopScreen();
+    assert(phone.ReadSealed());
 
     // New peers negotiate streaming without changing the authenticated framing.
     phone.SendSealed(Json("status").Raw("features", "[\"file.stream.v1\"]").Build());
@@ -811,6 +823,14 @@ void TestServiceEndToEnd() {
     phone.SendSealed(Json("file.end").Str("id", "incoming-stream").Build());
     const auto incomingStream = waitFor(EventKind::FileSaved);
     assert(incomingStream && std::filesystem::file_size(incomingStream->path) == 4);
+    {
+      // Streamed downloads also carry the mark of the web before reaching Downloads.
+      std::ifstream zone(std::filesystem::path(incomingStream->path + L":Zone.Identifier"), std::ios::binary);
+      std::string marker(64, '\0');
+      zone.read(marker.data(), static_cast<std::streamsize>(marker.size()));
+      marker.resize(static_cast<std::size_t>(zone.gcount()));
+      assert(marker.find("ZoneId=3") != std::string::npos);
+    }
     const auto incomingAck = phone.ReadSealed();
     assert(incomingAck);
     const auto ackRoot = feathercast::json::Parse(incomingAck->json);
@@ -1168,6 +1188,105 @@ void TestPendingConnectionLimits() {
   std::filesystem::remove_all(dir, ignored);
 }
 
+// Re-entering SendFile() synchronously from SendSlotFree must never deadlock
+// on mutex_ or self-join the finishing worker thread.
+void TestSendSlotFreeReentrancy() {
+  const auto dir = std::filesystem::temp_directory_path() /
+      ("feathercast-phone-reenter-test-" + std::to_string(GetCurrentProcessId()));
+  std::filesystem::create_directories(dir);
+  const auto firstFile = dir / L"first.txt";
+  const auto secondFile = dir / L"second.txt";
+  std::ofstream(firstFile, std::ios::binary) << "first";
+  std::ofstream(secondFile, std::ios::binary) << "second";
+
+  std::mutex mutex;
+  std::condition_variable cv;
+  int slotFreeCount = 0;
+  std::string secondId;
+  bool connected = false;
+
+  PhoneService service;
+  ServiceConfig config;
+  config.pcName = "Reenter Test PC";
+  config.stateFile = (dir / L"state.dat").wstring();
+  config.downloadsDir = (dir / L"downloads").wstring();
+  config.port = 0;
+  config.onEvent = [&](Event event) {
+    if (event.kind == EventKind::Connected) {
+      {
+        std::lock_guard lock(mutex);
+        connected = true;
+      }
+      cv.notify_all();
+      return;
+    }
+    if (event.kind == EventKind::SendSlotFree) {
+      bool shouldChain = false;
+      {
+        std::lock_guard lock(mutex);
+        ++slotFreeCount;
+        shouldChain = (slotFreeCount == 1);
+      }
+      if (shouldChain) {
+        assert(service.CanSendFile());
+        const std::string chained = service.SendFile(secondFile.wstring());
+        assert(!chained.empty());
+        std::lock_guard lock(mutex);
+        secondId = chained;
+      }
+      cv.notify_all();
+    }
+  };
+  std::string error;
+  assert(service.Start(config, &error));
+
+  const std::string uri = service.CreatePairingUri();
+  const Bytes pcPublic = *Base64UrlDecode(QueryParam(uri, "k"));
+  const Bytes token = *Base64UrlDecode(QueryParam(uri, "t"));
+  auto phoneKey = crypto::EcdhKeyPair::Generate();
+  assert(phoneKey);
+  const Bytes pairLabel = ToBytes(kPairProofLabel);
+  const Bytes proof = crypto::HmacSha256(
+      token, Concat({&pairLabel, &phoneKey->PublicKey(), &pcPublic}));
+  const std::string deviceId = "reenter-phone";
+  Bytes linkKey;
+  {
+    FakePhone phone(service.Port());
+    phone.SendPlain(Json("pair")
+                        .Str("deviceId", deviceId)
+                        .Str("name", "Reenter Phone")
+                        .Str("pub", Base64UrlEncode(phoneKey->PublicKey()))
+                        .Str("proof", Base64UrlEncode(proof))
+                        .Build());
+    const auto reply = phone.ReadPlain();
+    assert(reply && JsonString(*reply, "type") == "paired");
+    const auto shared = phoneKey->Agree(pcPublic);
+    assert(shared);
+    linkKey = crypto::Hkdf(*shared, token, kLinkKeyInfo, 32);
+  }
+  {
+    FakePhone phone(service.Port());
+    assert(phone.Authenticate(deviceId, linkKey));
+    {
+      std::unique_lock lock(mutex);
+      assert(cv.wait_for(lock, std::chrono::seconds(5), [&] { return connected; }));
+    }
+    const std::string firstId = service.SendFile(firstFile.wstring());
+    assert(!firstId.empty());
+    const auto msg1 = phone.ReadSealed();
+    assert(msg1 && msg1->binary == ToBytes("first") &&
+           msg1->json.find(firstId) != std::string::npos);
+    const auto msg2 = phone.ReadSealed();
+    assert(msg2 && msg2->binary == ToBytes("second"));
+    std::unique_lock lock(mutex);
+    assert(cv.wait_for(lock, std::chrono::seconds(5), [&] { return slotFreeCount >= 2; }));
+    assert(!secondId.empty() && msg2->json.find(secondId) != std::string::npos);
+  }
+  service.Stop();
+  std::error_code ignored;
+  std::filesystem::remove_all(dir, ignored);
+}
+
 int main() {
   // This test account may have no user DPAPI master key.
   feathercast::dpapi::AllowMachineScopeFallbackForTests();
@@ -1182,6 +1301,7 @@ int main() {
   TestIdleServiceShutdown();
   TestAbandonedPartialFiles();
   TestPendingConnectionLimits();
+  TestSendSlotFreeReentrancy();
   TestServiceEndToEnd();
   std::puts("phone protocol tests passed");
   return 0;

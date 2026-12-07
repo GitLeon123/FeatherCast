@@ -58,24 +58,62 @@ std::wstring MetadataDetail(const std::filesystem::path& path,
   return out.str();
 }
 
+std::wstring SafeExcerptSlice(const std::wstring& text, std::size_t start,
+                              std::size_t maxChars) {
+  std::size_t end = std::min(text.size(), start + maxChars);
+  // Never slice through a UTF-16 surrogate pair at either boundary.
+  if (start > 0 && start < end && IS_LOW_SURROGATE(text[start])) {
+    ++start;
+  }
+  if (end > start && end < text.size() && IS_HIGH_SURROGATE(text[end - 1])) {
+    --end;
+  }
+  return text.substr(start, end - start);
+}
+
+wchar_t FoldAsciiOrWideLower(wchar_t ch) noexcept {
+  if (ch < 0x80) {
+    return (ch >= L'A' && ch <= L'Z') ? static_cast<wchar_t>(ch - L'A' + L'a')
+                                      : ch;
+  }
+  return static_cast<wchar_t>(std::towlower(ch));
+}
+
 std::wstring Excerpt(const std::wstring& text, const std::wstring& terms) {
   if (text.size() <= kMaxTextExcerptChars) return text;
   std::wstring token;
   for (const wchar_t ch : terms) {
-    if (std::iswalnum(ch) || ch == L'_') token.push_back(ch);
+    if (std::iswalnum(ch) || ch == L'_') token.push_back(FoldAsciiOrWideLower(ch));
     else if (!token.empty()) break;
   }
-  if (token.empty()) return text.substr(0, kMaxTextExcerptChars);
-  const std::wstring lowered = core::Lower(text);
-  const std::size_t match = lowered.find(core::Lower(token));
-  if (match == std::wstring::npos) return text.substr(0, kMaxTextExcerptChars);
+  if (token.empty()) return SafeExcerptSlice(text, 0, kMaxTextExcerptChars);
+  const auto found = std::search(
+      text.begin(), text.end(), token.begin(), token.end(),
+      [](wchar_t sourceCh, wchar_t tokenCh) {
+        return FoldAsciiOrWideLower(sourceCh) == tokenCh;
+      });
+  if (found == text.end()) {
+    return SafeExcerptSlice(text, 0, kMaxTextExcerptChars);
+  }
+  const auto match = static_cast<std::size_t>(found - text.begin());
   const std::size_t before = kMaxTextExcerptChars / 3;
   const std::size_t start = match > before ? match - before : 0;
-  return text.substr(start, kMaxTextExcerptChars);
+  return SafeExcerptSlice(text, start, kMaxTextExcerptChars);
 }
 
 bool DecodeImage(const std::filesystem::path& path, Result& result,
-                 std::stop_token token, IWICImagingFactory** cachedFactory) {
+                 std::stop_token token, bool& comInitialized,
+                 IWICImagingFactory** cachedFactory) {
+  if (!comInitialized) {
+    // Initialize STA COM lazily ONLY when decoding an actual image so text and
+    // folder previews never spin up COM/WIC or the process-wide MTA threadpool.
+    const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (SUCCEEDED(hr)) {
+      comInitialized = true;
+    } else if (hr != RPC_E_CHANGED_MODE) {
+      return false;
+    }
+  }
   ComPtr<IWICImagingFactory> localFactory;
   IWICImagingFactory* factory = cachedFactory ? *cachedFactory : nullptr;
   if (!factory) {
@@ -142,26 +180,35 @@ PreviewService::PreviewService(ResultSink sink, ErrorSink errors)
 
 PreviewService::~PreviewService() { Stop(); }
 
-void PreviewService::Start() {
+void PreviewService::Start(std::chrono::milliseconds idleTimeout) {
   std::lock_guard lock(mutex_);
   if (started_) return;
+  idleTimeout_ =
+      idleTimeout.count() > 0 ? idleTimeout : std::chrono::seconds(30);
   stopping_ = false;
   started_ = true;
 }
 
 void PreviewService::Stop() {
   std::jthread worker;
+  std::shared_ptr<ExitGate> gate;
   {
     std::lock_guard lock(mutex_);
-    if (!started_ && !worker_.joinable()) return;
-    stopping_ = true;
-    started_ = false;
-    pending_.reset();
-    if (worker_.joinable()) worker_.request_stop();
-    worker = std::move(worker_);
+    gate = exitGate_;
+    if (started_ || worker_.joinable()) {
+      stopping_ = true;
+      started_ = false;
+      pending_.reset();
+      if (worker_.joinable()) worker_.request_stop();
+      worker = std::move(worker_);
+    }
   }
   cv_.notify_all();
   if (worker.joinable()) worker.join();
+  if (gate) {
+    std::unique_lock gateLock(gate->mutex);
+    gate->cv.wait(gateLock, [&] { return gate->active == 0; });
+  }
   std::lock_guard lock(mutex_);
   workerActive_ = false;
   stopping_ = false;
@@ -177,8 +224,25 @@ bool PreviewService::Load(Request request) {
     pending_ = std::move(request);
     if (!workerActive_) {
       if (worker_.joinable()) finishedWorker = std::move(worker_);
+      auto gate = exitGate_;
+      {
+        std::lock_guard gateLock(gate->mutex);
+        ++gate->active;
+      }
       workerActive_ = true;
-      worker_ = std::jthread([this](std::stop_token token) { WorkerLoop(token); });
+      try {
+        worker_ = std::jthread([this, gate](std::stop_token token) {
+          WorkerLoop(token, gate);
+        });
+      } catch (...) {
+        workerActive_ = false;
+        {
+          std::lock_guard gateLock(gate->mutex);
+          if (gate->active > 0) --gate->active;
+        }
+        gate->cv.notify_all();
+        throw;
+      }
     } else {
       notify = true;
     }
@@ -194,13 +258,10 @@ void PreviewService::Invalidate(std::uint64_t generation) {
   pending_.reset();
 }
 
-void PreviewService::WorkerLoop(std::stop_token token) {
+void PreviewService::WorkerLoop(std::stop_token token,
+                                std::shared_ptr<ExitGate> gate) {
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-  // Only image decoding needs COM. Without it DecodeImage fails and the pane
-  // says the image could not be decoded, so a failed initialization is not
-  // fatal, but only a successful one may be balanced by CoUninitialize.
-  const bool comInitialized =
-      SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+  bool comInitialized = false;
   IWICImagingFactory* cachedFactory = nullptr;
   // An exception escaping this thread terminates the app, so neither a
   // failing preview nor a failing sink may leave the loop.
@@ -210,12 +271,12 @@ void PreviewService::WorkerLoop(std::stop_token token) {
     } catch (...) {
     }
   };
-  constexpr auto kIdleTimeout = std::chrono::seconds(30);
+  std::jthread self;
   for (;;) {
     Request request;
     {
       std::unique_lock lock(mutex_);
-      const bool woke = cv_.wait_for(lock, kIdleTimeout, [&] {
+      const bool woke = cv_.wait_for(lock, idleTimeout_, [&] {
         return stopping_ || token.stop_requested() || pending_.has_value();
       });
       if (stopping_ || token.stop_requested()) {
@@ -224,6 +285,7 @@ void PreviewService::WorkerLoop(std::stop_token token) {
       }
       if (!woke && !pending_.has_value()) {
         workerActive_ = false;
+        self = std::move(worker_);
         break;
       }
       request = std::move(*pending_);
@@ -231,7 +293,7 @@ void PreviewService::WorkerLoop(std::stop_token token) {
     }
     std::optional<Result> result;
     try {
-      result = Build(request, token, comInitialized ? &cachedFactory : nullptr);
+      result = Build(request, token, comInitialized, &cachedFactory);
     } catch (...) {
       report(std::current_exception());
       // The pane shows "Loading preview..." until a result for the current
@@ -264,10 +326,18 @@ void PreviewService::WorkerLoop(std::stop_token token) {
     cachedFactory = nullptr;
   }
   if (comInitialized) CoUninitialize();
+  // Never touch `this` after breaking on idle exit; detach to release handle.
+  if (self.joinable()) self.detach();
+  {
+    std::lock_guard gateLock(gate->mutex);
+    if (gate->active > 0) --gate->active;
+  }
+  gate->cv.notify_all();
 }
 
 Result PreviewService::Build(const Request& request,
                              std::stop_token token,
+                             bool& comInitialized,
                              IWICImagingFactory** cachedFactory) const {
   Result result;
   result.generation = request.generation;
@@ -303,7 +373,7 @@ Result PreviewService::Build(const Request& request,
     return result;
   }
   if (file_content::IsImage(request.path) && bytes <= kMaxImageBytes) {
-    if (DecodeImage(request.path, result, token, cachedFactory)) {
+    if (DecodeImage(request.path, result, token, comInitialized, cachedFactory)) {
       result.kind = Kind::Image;
     } else {
       result.kind = Kind::Error;

@@ -1,6 +1,7 @@
 #include "capability_catalog.hpp"
 #include "accessibility_projection.hpp"
 #include "command_catalog.hpp"
+#include "screenshot_rasterizer.hpp"
 #include "settings_catalog.hpp"
 #include "settings_presentation.hpp"
 #include "shortcut.hpp"
@@ -14,7 +15,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <memory>
 #include <optional>
+#include <vector>
 
 int main() {
   feathercast::ui::HitRegions geometry;
@@ -51,7 +54,7 @@ int main() {
   const auto commands = feathercast::commands::BuildCommandItems();
   assert(!commands.empty());
   assert(std::all_of(commands.begin(), commands.end(),
-                     [](const auto& item) { return item.isCommand; }));
+                     [](const auto& item) { return item.IsCommand(); }));
   const auto* shutdown =
       feathercast::commands::Find(feathercast::app::CommandKind::ShutDown);
   assert(shutdown && shutdown->confirmation);
@@ -82,16 +85,19 @@ int main() {
   assert(capabilityMatches.front()->stableId == L"calculator");
   const auto capabilityItem =
       feathercast::capabilities::Display(*capabilityMatches.front());
-  assert(capabilityItem.isCapability);
+  assert(capabilityItem.IsCapability());
   assert(capabilityItem.Key() == L"capability:calculator");
-  assert(capabilityItem.capability.action.kind ==
+  assert(capabilityItem.Capability().action.kind ==
          feathercast::app::CapabilityActionKind::SeedQuery);
 
   using feathercast::ui::ResultIcon;
   feathercast::app::DisplayItem gameFallback;
-  gameFallback.app.name = L"Game without a local icon";
-  gameFallback.app.path = L"E:\\Games\\Fixture";
-  gameFallback.app.isGame = true;
+  {
+    auto& app = gameFallback.MutableApp();
+    app.name = L"Game without a local icon";
+    app.path = L"E:\\Games\\Fixture";
+    app.isGame = true;
+  }
   assert(gameFallback.IconKey().empty());
   assert(feathercast::ui::ResolveResultIcon(gameFallback) ==
          ResultIcon::Gamepad);
@@ -207,8 +213,7 @@ int main() {
   assert(commandIcons.size() == feathercast::commands::Catalog().size());
   for (const auto& [kind, expected] : commandIcons) {
     feathercast::app::DisplayItem item;
-    item.isCommand = true;
-    item.command = kind;
+    item.MutableCommand().command = kind;
     assert(feathercast::commands::Find(kind));
     assert(feathercast::ui::ResolveResultIcon(item) == expected);
     assert(expected != ResultIcon::App);
@@ -252,31 +257,30 @@ int main() {
   };
   for (const auto& [kind, expected] : actionIcons) {
     feathercast::app::DisplayItem item;
-    item.isAction = true;
-    item.action = kind;
+    item.MutableAction().action = kind;
     assert(feathercast::ui::ResolveResultIcon(item) == expected);
   }
 
   feathercast::app::DisplayItem internal;
-  internal.isCalculator = true;
+  internal.MutableCalculation().isConversion = false;
   assert(feathercast::ui::ResolveResultIcon(internal) == ResultIcon::Calculator);
   internal = {};
-  internal.isConversion = true;
+  internal.MutableCalculation().isConversion = true;
   assert(feathercast::ui::ResolveResultIcon(internal) == ResultIcon::Convert);
   internal = {};
-  internal.isWebSearch = true;
+  internal.MutableWebSearch();
   assert(feathercast::ui::ResolveResultIcon(internal) == ResultIcon::WebSearch);
   internal = {};
-  internal.isExtension = true;
+  internal.MutableExtensionPayload();
   assert(feathercast::ui::ResolveResultIcon(internal) == ResultIcon::Puzzle);
   internal = {};
-  internal.isSnippet = true;
+  internal.MutableSnippetPayload();
   assert(feathercast::ui::ResolveResultIcon(internal) == ResultIcon::Document);
   internal = {};
-  internal.isClipboard = true;
+  internal.MutableClipboardPayload();
   assert(feathercast::ui::ResolveResultIcon(internal) == ResultIcon::Clipboard);
   internal = {};
-  internal.isRunCommand = true;
+  internal.MutableRunCommandPayload();
   assert(feathercast::ui::ResolveResultIcon(internal) == ResultIcon::Terminal);
   for (const auto [kind, expected] : {
            std::pair{feathercast::app::UtilityKind::LocalTime, ResultIcon::Clock},
@@ -286,16 +290,16 @@ int main() {
            std::pair{feathercast::app::UtilityKind::Text, ResultIcon::Code},
            std::pair{feathercast::app::UtilityKind::Color, ResultIcon::Palette}}) {
     internal = {};
-    internal.utility = feathercast::app::UtilityResult{kind};
+    internal.MutableUtility() = feathercast::app::UtilityResult{kind};
     assert(feathercast::ui::ResolveResultIcon(internal) == expected);
   }
   internal = {};
-  internal.app.source = L"quicklink";
+  internal.MutableApp().source = L"quicklink";
   assert(feathercast::ui::ResolveResultIcon(internal) == ResultIcon::Link);
   internal = {};
-  internal.app.source = L"file";
+  internal.MutableApp().source = L"file";
   assert(feathercast::ui::ResolveResultIcon(internal) == ResultIcon::File);
-  internal.app.fileIsDirectory = true;
+  internal.MutableApp().fileIsDirectory = true;
   assert(feathercast::ui::ResolveResultIcon(internal) == ResultIcon::Folder);
   internal = {};
   assert(feathercast::ui::ResolveResultIcon(internal) == ResultIcon::App);
@@ -562,22 +566,27 @@ int main() {
   feathercast::ui::OverlayController::SetScroll(overlay, 90, 50);
   assert(overlay.scroll == 50);
   feathercast::app::DisplayItem actionTarget;
-  actionTarget.app.id = L"terminal";
-  actionTarget.app.name = L"Terminal";
+  {
+    auto& app = actionTarget.MutableApp();
+    app.id = L"terminal";
+    app.name = L"Terminal";
+  }
   feathercast::ui::OverlayController::EnterAction(
       overlay, actionTarget, L"app:terminal");
-  assert(overlay.actionMode && overlay.actionTarget.app.id == L"terminal");
+  assert(overlay.actionMode && overlay.actionTarget.App().id == L"terminal");
   feathercast::ui::OverlayController::RestoreNavigation(overlay);
   assert(!overlay.actionMode && overlay.selected == 2 && overlay.scroll == 50);
 
   feathercast::app::DisplayItem commandTarget;
-  commandTarget.isCommand = true;
-  commandTarget.command = feathercast::app::CommandKind::VolumeUp;
-  commandTarget.commandStableId = L"volume-up";
-  commandTarget.commandName = L"Volume up";
+  {
+    auto& cmd = commandTarget.MutableCommand();
+    cmd.command = feathercast::app::CommandKind::VolumeUp;
+    cmd.stableId = L"volume-up";
+    cmd.name = L"Volume up";
+  }
   feathercast::ui::OverlayController::EnterAction(
       overlay, commandTarget, L"command:volume-up");
-  assert(overlay.actionMode && overlay.actionTarget.isCommand &&
+  assert(overlay.actionMode && overlay.actionTarget.IsCommand() &&
          overlay.actionTarget.InvocationKey() == L"command:volume-up");
   feathercast::ui::OverlayController::RestoreNavigation(overlay);
   assert(!overlay.actionMode && overlay.selected == 2 && overlay.scroll == 50);
@@ -709,22 +718,22 @@ int main() {
 
   const auto discoverEmpty = feathercast::capabilities::EmptyStateDisplay(
       feathercast::capabilities::EmptyStateAction::Discover);
-  assert(discoverEmpty.isCapability &&
-         discoverEmpty.capability.action.kind ==
+  assert(discoverEmpty.IsCapability() &&
+         discoverEmpty.Capability().action.kind ==
              feathercast::app::CapabilityActionKind::OpenBrowse);
   const auto privacyEmpty = feathercast::capabilities::EmptyStateDisplay(
       feathercast::capabilities::EmptyStateAction::FilesPrivacy);
-  assert(privacyEmpty.capability.action.kind ==
+  assert(privacyEmpty.Capability().action.kind ==
              feathercast::app::CapabilityActionKind::OpenSettings &&
-         privacyEmpty.capability.action.settingsCategory ==
+         privacyEmpty.Capability().action.settingsCategory ==
              feathercast::app::SettingsCategory::Privacy);
   const auto moreToolsEmpty = feathercast::capabilities::EmptyStateDisplay(
       feathercast::capabilities::EmptyStateAction::MoreTools);
-  assert(moreToolsEmpty.isCapability &&
-         moreToolsEmpty.capability.stableId == L"empty:more-tools" &&
-         moreToolsEmpty.capability.action.kind ==
+  assert(moreToolsEmpty.IsCapability() &&
+         moreToolsEmpty.Capability().stableId == L"empty:more-tools" &&
+         moreToolsEmpty.Capability().action.kind ==
              feathercast::app::CapabilityActionKind::OpenBrowse &&
-         moreToolsEmpty.capability.action.browseView ==
+         moreToolsEmpty.Capability().action.browseView ==
              feathercast::app::BrowseView::Capabilities);
 
   using feathercast::window_activation::ExistingInstanceResult;
@@ -876,12 +885,38 @@ int main() {
 
     assert(ShortcutConflictOwner(L"control+shift+s", assignments) ==
            std::optional<std::wstring>(L"Region screenshot"));
+    // Modifier and key synonyms must be recognized as conflicts.
+    assert(ShortcutConflictOwner(L"Ctrl+Shift+S", assignments) ==
+           std::optional<std::wstring>(L"Region screenshot"));
+    const std::vector<ShortcutAssignment> synonymAssignments = {
+        {L"Open FeatherCast", L"Ctrl+Space"},
+        {L"Region screenshot", L"Win+Shift+S"},
+        {L"Submit", L"Super+Return"},
+        {L"Scroll", L"Alt+PageDown"},
+    };
+    assert(ShortcutConflictOwner(L"Control+Space", synonymAssignments) ==
+           std::optional<std::wstring>(L"Open FeatherCast"));
+    assert(ShortcutConflictOwner(L"Super+Shift+S", synonymAssignments) ==
+           std::optional<std::wstring>(L"Region screenshot"));
+    assert(ShortcutConflictOwner(L"Win+Enter", synonymAssignments) ==
+           std::optional<std::wstring>(L"Submit"));
+    assert(ShortcutConflictOwner(L"Alt+Page Down", synonymAssignments) ==
+           std::optional<std::wstring>(L"Scroll"));
     assert(!ShortcutConflictOwner(L"Control+Shift+T", assignments));
     assert(!ShortcutConflictOwner(L"none", assignments));
     assert(!ShortcutConflictOwner(L"", assignments));
     assert(ShortcutConflictMessage(L"Control+Shift+S", L"Region screenshot") ==
            L"Ctrl+Shift+S is already used by Region screenshot. Pick another "
            L"shortcut or clear that one first.");
+
+    // Settings catalog prepared search cache frees cleanly on idle and rebuilds
+    // identically on the next query.
+    const auto beforeFree = feathercast::settings_catalog::Search(L"animation");
+    assert(!beforeFree.empty());
+    feathercast::settings_catalog::FreeSettingsCatalogMemory();
+    const auto afterFree = feathercast::settings_catalog::Search(L"animation");
+    assert(afterFree == beforeFree);
+    feathercast::settings_catalog::FreeSettingsCatalogMemory();
 
     assert(FormatCount(0) == L"0");
     assert(FormatCount(999) == L"999");
@@ -901,6 +936,164 @@ int main() {
     assert(std::abs(center - std::floor(center) - 0.5f) < 0.001f);
     assert(std::abs(HairlineWidth(1.5f) * 1.5f - 1.0f) < 0.001f);
     assert(HairlineWidth(0.0f) > 0.0f);
+  }
+
+  {
+    // Screenshot rasterizer regression checks:
+    // 1. 1D-scratch separable ApplyBlur matches an explicit 2D reference blur.
+    using namespace feathercast::screenshot;
+    Draft draft;
+    draft.sourceBounds = {0, 0, 29, 23};
+    draft.width = 29;
+    draft.height = 23;
+    draft.stride = draft.width * 4;
+    draft.pixelScale = 1.0f;  // blur radius = 3
+    auto pixels = std::make_shared<std::vector<std::uint8_t>>(
+        static_cast<std::size_t>(draft.stride) * draft.height,
+        std::uint8_t{255});
+    for (std::uint32_t y = 0; y < draft.height; ++y) {
+      for (std::uint32_t x = 0; x < draft.width; ++x) {
+        auto* p = pixels->data() + static_cast<std::size_t>(y) * draft.stride +
+                  static_cast<std::size_t>(x) * 4;
+        p[0] = static_cast<std::uint8_t>((x * 19 + y * 7) % 256);
+        p[1] = static_cast<std::uint8_t>((x * 5 + y * 23) % 256);
+        p[2] = static_cast<std::uint8_t>((x * 11 + y * 13 + 37) % 256);
+        p[3] = 255;
+      }
+    }
+    draft.pixels = pixels;
+
+    Annotation blur;
+    blur.tool = Tool::Blur;
+    blur.bounds = {4, 3, 25, 20};
+    const auto rendered = Render(draft, draft.sourceBounds, {blur});
+    assert(rendered && rendered->Valid());
+
+    // Reference two-pass box blur (radius = 3) over [4, 25) x [3, 20).
+    constexpr int left = 4, top = 3, right = 25, bottom = 20, radius = 3;
+    const int rw = right - left;
+    const int rh = bottom - top;
+    std::vector<std::uint8_t> horiz(static_cast<std::size_t>(rw) * rh * 4,
+                                    std::uint8_t{255});
+    for (int y = 0; y < rh; ++y) {
+      for (int x = 0; x < rw; ++x) {
+        std::uint32_t sum[3]{};
+        std::uint32_t count = 0;
+        for (int dx = std::max(0, x - radius); dx <= std::min(rw - 1, x + radius); ++dx) {
+          const auto* src = pixels->data() +
+                            static_cast<std::size_t>(top + y) * draft.stride +
+                            static_cast<std::size_t>(left + dx) * 4;
+          for (int c = 0; c < 3; ++c) sum[c] += src[c];
+          ++count;
+        }
+        auto* dst = horiz.data() + (static_cast<std::size_t>(y) * rw + x) * 4;
+        for (int c = 0; c < 3; ++c) {
+          dst[c] = static_cast<std::uint8_t>((sum[c] + count / 2) / count);
+        }
+      }
+    }
+    for (int y = 0; y < rh; ++y) {
+      for (int x = 0; x < rw; ++x) {
+        std::uint32_t sum[3]{};
+        std::uint32_t count = 0;
+        for (int dy = std::max(0, y - radius); dy <= std::min(rh - 1, y + radius); ++dy) {
+          const auto* src = horiz.data() + (static_cast<std::size_t>(dy) * rw + x) * 4;
+          for (int c = 0; c < 3; ++c) sum[c] += src[c];
+          ++count;
+        }
+        const auto* actual = rendered->pixels.data() +
+                             static_cast<std::size_t>(top + y) * rendered->stride +
+                             static_cast<std::size_t>(left + x) * 4;
+        for (int c = 0; c < 3; ++c) {
+          const auto expected = static_cast<std::uint8_t>((sum[c] + count / 2) / count);
+          assert(actual[c] == expected);
+        }
+        assert(actual[3] == 255);
+      }
+    }
+
+    // 2. Cropped text annotations must stay anchored in draft space without
+    // shifting inward or re-wrapping when clipped on left, top, or right.
+    Draft textDraft;
+    textDraft.sourceBounds = {0, 0, 240, 120};
+    textDraft.width = 240;
+    textDraft.height = 120;
+    textDraft.stride = textDraft.width * 4;
+    auto bgPixels = std::make_shared<std::vector<std::uint8_t>>(
+        static_cast<std::size_t>(textDraft.stride) * textDraft.height,
+        std::uint8_t{30});
+    for (std::size_t i = 3; i < bgPixels->size(); i += 4) (*bgPixels)[i] = 255;
+    textDraft.pixels = bgPixels;
+
+    Annotation textAnn;
+    textAnn.tool = Tool::Text;
+    textAnn.bounds = {20, 20, 220, 100};
+    textAnn.text = L"Alpha Beta Gamma Delta";
+    textAnn.color = {255, 255, 255, 255};
+    textAnn.fontSize = 24;
+    textAnn.fontFamily = L"Segoe UI";
+
+    const auto fullText = Render(textDraft, textDraft.sourceBounds, {textAnn});
+    assert(fullText && fullText->Valid());
+
+    const Rect topLeftCrop{52, 30, 240, 120};
+    const auto clippedTopLeft = Render(textDraft, topLeftCrop, {textAnn});
+    assert(clippedTopLeft && clippedTopLeft->Valid());
+    bool sawGlyphPixel = false;
+    for (int y = 2; y < 60; ++y) {
+      for (int x = 2; x < 160; ++x) {
+        const auto* a = clippedTopLeft->pixels.data() +
+                        static_cast<std::size_t>(y) * clippedTopLeft->stride +
+                        static_cast<std::size_t>(x) * 4;
+        const auto* b = fullText->pixels.data() +
+                        static_cast<std::size_t>(y + topLeftCrop.top) * fullText->stride +
+                        static_cast<std::size_t>(x + topLeftCrop.left) * 4;
+        assert(a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == 255);
+        if (a[0] != 30 || a[1] != 30 || a[2] != 30) sawGlyphPixel = true;
+      }
+    }
+    assert(sawGlyphPixel);
+
+    const Rect rightCrop{0, 0, 128, 120};
+    const auto clippedRight = Render(textDraft, rightCrop, {textAnn});
+    assert(clippedRight && clippedRight->Valid());
+    for (int y = 22; y < 96; ++y) {
+      for (int x = 24; x < 124; ++x) {
+        const auto* a = clippedRight->pixels.data() +
+                        static_cast<std::size_t>(y) * clippedRight->stride +
+                        static_cast<std::size_t>(x) * 4;
+        const auto* b = fullText->pixels.data() +
+                        static_cast<std::size_t>(y) * fullText->stride +
+                        static_cast<std::size_t>(x) * 4;
+        assert(a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == 255);
+      }
+    }
+
+    // 3. DrawLine with >46,340 px span must not overflow 32-bit int.
+    Draft lineDraft;
+    lineDraft.sourceBounds = {0, 0, 20, 20};
+    lineDraft.width = 20;
+    lineDraft.height = 20;
+    lineDraft.stride = lineDraft.width * 4;
+    auto black = std::make_shared<std::vector<std::uint8_t>>(
+        static_cast<std::size_t>(lineDraft.stride) * lineDraft.height,
+        std::uint8_t{0});
+    for (std::size_t i = 3; i < black->size(); i += 4) (*black)[i] = 255;
+    lineDraft.pixels = black;
+
+    Annotation wideLine;
+    wideLine.tool = Tool::Line;
+    wideLine.points = {{-100000, 10}, {100000, 10}};
+    wideLine.color = {255, 0, 0, 255};
+    wideLine.strokeWidth = 2;
+    const auto lineRendered = Render(lineDraft, lineDraft.sourceBounds, {wideLine});
+    assert(lineRendered && lineRendered->Valid());
+    for (int x = 0; x < 20; ++x) {
+      const auto* p = lineRendered->pixels.data() +
+                      static_cast<std::size_t>(10) * lineRendered->stride +
+                      static_cast<std::size_t>(x) * 4;
+      assert(p[0] == 0 && p[1] == 0 && p[2] == 255 && p[3] == 255);
+    }
   }
   return 0;
 }

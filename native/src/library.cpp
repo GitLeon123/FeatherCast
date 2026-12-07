@@ -1,6 +1,8 @@
 #include "library.hpp"
 
+#include "automation.hpp"
 #include "core.hpp"
+#include "shortcut.hpp"
 
 #include <algorithm>
 #include <cwctype>
@@ -270,6 +272,98 @@ std::optional<std::wstring> ValidateWebSearch(
   if (HasDuplicateKeyword(existing, keyword, editingIndex,
                           [](const auto& item) { return item.keyword; })) {
     return L"Another web search already uses this keyword.";
+  }
+  return std::nullopt;
+}
+
+bool KeywordUsedByAutomation(
+    const std::wstring& keyword,
+    const std::vector<settings::Quicklink>& scripts,
+    const std::vector<settings::Quicklink>& workspaces) {
+  const std::wstring normalized = core::Normalize(keyword);
+  if (normalized.empty()) return false;
+  for (const auto* items : {&scripts, &workspaces}) {
+    if (std::any_of(items->begin(), items->end(), [&](const auto& item) {
+          return core::Normalize(item.keyword) == normalized;
+        })) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::optional<std::wstring> ValidateAutomationItem(
+    const settings::Quicklink& candidate, bool isScript,
+    const std::vector<settings::Quicklink>& existing,
+    const std::vector<settings::Quicklink>& otherAutomation,
+    const std::vector<settings::Quicklink>& quicklinks,
+    const std::vector<AppAlias>& appAliases,
+    const std::vector<CommandAlias>& commandAliases,
+    const std::vector<snippets::Snippet>& snippets,
+    std::optional<std::size_t> editingIndex) {
+  if (const auto error = automation::Validate(
+          isScript ? automation::Kind::Script : automation::Kind::Workspace,
+          candidate)) {
+    return error;
+  }
+  const std::wstring normalized = core::Normalize(candidate.keyword);
+  for (std::size_t index = 0; index < existing.size(); ++index) {
+    if (editingIndex && *editingIndex == index) continue;
+    if (core::Normalize(existing[index].keyword) == normalized) {
+      return L"That keyword is already used.";
+    }
+  }
+  for (const auto* items : {&quicklinks, &otherAutomation}) {
+    for (const auto& item : *items) {
+      if (core::Normalize(item.keyword) == normalized) {
+        return L"That keyword is already used by another library item.";
+      }
+    }
+  }
+  for (const auto& item : commandAliases) {
+    if (core::Normalize(item.alias) == normalized) {
+      return L"That keyword is already used by a command alias.";
+    }
+  }
+  for (const auto& item : appAliases) {
+    if (core::Normalize(item.alias) == normalized) {
+      return L"That keyword is already used by an app alias.";
+    }
+  }
+  for (const auto& item : snippets) {
+    if (core::Normalize(item.keyword) == normalized) {
+      return L"That keyword is already used by a snippet.";
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<std::wstring> ValidateCommandShortcut(
+    const CommandAlias& candidate,
+    const std::vector<CommandAlias>& existing,
+    const std::vector<std::wstring>& reservedShortcuts,
+    std::optional<std::size_t> editingIndex) {
+  if (Trim(candidate.stableId).empty()) return L"Choose a command.";
+  if (const auto error = automation::ValidateShortcut(candidate.alias)) {
+    return error;
+  }
+  const std::wstring chord = shortcut::ParseShortcut(candidate.alias).display;
+  for (const auto& reserved : reservedShortcuts) {
+    const auto parsed = shortcut::ParseShortcut(reserved);
+    if (parsed.valid && parsed.display == chord) {
+      return L"That shortcut is already assigned to a FeatherCast action.";
+    }
+  }
+  const std::wstring normalizedId = NormalizeKeyword(candidate.stableId);
+  for (std::size_t index = 0; index < existing.size(); ++index) {
+    if (editingIndex && *editingIndex == index) continue;
+    if (NormalizeKeyword(existing[index].stableId) == normalizedId) {
+      return L"That command already has a shortcut. Edit the existing assignment.";
+    }
+    const auto parsed = shortcut::ParseShortcut(existing[index].alias);
+    if (parsed.valid && parsed.display == chord) {
+      return L"That shortcut is already assigned to a FeatherCast action.";
+    }
   }
   return std::nullopt;
 }

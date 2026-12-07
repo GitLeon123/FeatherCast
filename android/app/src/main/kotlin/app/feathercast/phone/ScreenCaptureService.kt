@@ -75,6 +75,7 @@ class ScreenCaptureService : Service() {
     private var fullDisplay = true
     private var lastKeyRequest = 0L
     private var lastCapabilities = ""
+    private var lastCapabilitiesCheck = 0L
     private val screenOff = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == Intent.ACTION_SCREEN_OFF) finish("The phone screen was locked or turned off. Start a new session to share again.")
@@ -120,8 +121,13 @@ class ScreenCaptureService : Service() {
             if (consent == null || intent?.getIntExtra("result", 0) != Activity.RESULT_OK) {
                 finish("Screen sharing was not approved."); return START_NOT_STICKY
             }
-            projection = getSystemService(MediaProjectionManager::class.java).getMediaProjection(Activity.RESULT_OK, consent)
-            projection?.registerCallback(object : MediaProjection.Callback() {
+            val obtained = getSystemService(MediaProjectionManager::class.java).getMediaProjection(Activity.RESULT_OK, consent)
+            if (obtained == null) {
+                finish("Android could not start screen sharing. Open FeatherCast and approve a new request.")
+                return START_NOT_STICKY
+            }
+            projection = obtained
+            obtained.registerCallback(object : MediaProjection.Callback() {
                 override fun onStop() { finish("Android stopped screen sharing. Start a new session on your PC.") }
                 override fun onCapturedContentResize(width: Int, height: Int) {
                     if (!stopped.get() && (width != sourceWidth || height != sourceHeight)) configureVideo(width, height)
@@ -141,6 +147,7 @@ class ScreenCaptureService : Service() {
                 media = connection
                 connection.setReadTimeout(0)
                 handler.post {
+                    if (stopped.get()) return@post
                     val size = displaySize()
                     configureVideo(size.widthPixels, size.heightPixels)
                     getSystemService(DisplayManager::class.java).registerDisplayListener(displayListener, handler)
@@ -197,9 +204,9 @@ class ScreenCaptureService : Service() {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                 setInteger(MediaFormat.KEY_BIT_RATE, 3_000_000)
                 setInteger(MediaFormat.KEY_FRAME_RATE, 30)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 5)
                 setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
-                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000)
+                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 1_500_000)
                 if (Build.VERSION.SDK_INT >= 29) setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
             }
             val codec = codecName?.let { MediaCodec.createByCodecName(it) } ?: MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
@@ -306,6 +313,9 @@ class ScreenCaptureService : Service() {
     }
 
     private fun sendCapabilities(force: Boolean = false) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (!force && now - lastCapabilitiesCheck < 2_000L) return
+        lastCapabilitiesCheck = now
         val store = PhoneApp.instance.store
         val control = fullDisplay && store.remoteControl && RemoteControlService.instance != null
         val keyboard = fullDisplay && store.remoteControl && PcKeyboardService.selected(this)
@@ -356,30 +366,46 @@ class ScreenCaptureService : Service() {
             while (!stopped.get()) {
                 val input = codec.dequeueInputBuffer(10_000)
                 if (input >= 0) {
-                    val read = recorder.read(data, 0, data.size, AudioRecord.READ_BLOCKING)
-                    if (read <= 0) break
-                    codec.getInputBuffer(input)?.put(data, 0, read)
-                    codec.queueInputBuffer(input, 0, read, base + frames * 1_000_000 / 48_000, 0)
-                    frames += read / 4
-                }
-                var output = codec.dequeueOutputBuffer(info, 0)
-                if (output == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) config = codec.outputFormat.getByteBuffer("csd-0")?.bytes()
-                while (output >= 0) {
-                    val current = version
-                    if (current > 0 && info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                        if (audioVersion != current) {
-                            config?.let { offer(ScreenMediaPacket(ScreenMediaKind.AudioConfig, ScreenMessages.audioConfig(sessionId, current), it)) }
-                            audioVersion = current
-                        }
-                        val buffer = codec.getOutputBuffer(output)
-                        if (buffer != null) {
-                            buffer.position(info.offset); buffer.limit(info.offset + info.size)
-                            offer(ScreenMediaPacket(ScreenMediaKind.Audio, ScreenMessages.audio(sessionId, current, info.presentationTimeUs),
-                                buffer.bytes(), info.presentationTimeUs))
-                        }
+                    val inBuffer = codec.getInputBuffer(input)
+                    if (inBuffer != null) {
+                        inBuffer.clear()
+                        val chunk = minOf(data.size, inBuffer.remaining())
+                        val read = recorder.read(data, 0, chunk, AudioRecord.READ_BLOCKING)
+                        if (read <= 0) break
+                        inBuffer.put(data, 0, read)
+                        codec.queueInputBuffer(input, 0, read, base + frames * 1_000_000 / 48_000, 0)
+                        frames += read / 4
+                    } else {
+                        codec.queueInputBuffer(input, 0, 0, base + frames * 1_000_000 / 48_000, 0)
                     }
-                    codec.releaseOutputBuffer(output, false)
-                    output = codec.dequeueOutputBuffer(info, 0)
+                }
+                while (!stopped.get()) {
+                    val output = codec.dequeueOutputBuffer(info, 0)
+                    if (output == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        config = codec.outputFormat.getByteBuffer("csd-0")?.bytes()
+                        continue
+                    }
+                    if (output < 0) break
+                    try {
+                        val current = version
+                        val buffer = codec.getOutputBuffer(output)
+                        if (buffer != null && info.size > 0) {
+                            buffer.position(info.offset); buffer.limit(info.offset + info.size)
+                            if ((info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+                                if (config == null) config = buffer.bytes()
+                            } else if (current > 0) {
+                                val cfg = config
+                                if (audioVersion != current && cfg != null) {
+                                    offer(ScreenMediaPacket(ScreenMediaKind.AudioConfig, ScreenMessages.audioConfig(sessionId, current), cfg))
+                                    audioVersion = current
+                                }
+                                offer(ScreenMediaPacket(ScreenMediaKind.Audio, ScreenMessages.audio(sessionId, current, info.presentationTimeUs),
+                                    buffer.bytes(), info.presentationTimeUs))
+                            }
+                        }
+                    } finally {
+                        codec.releaseOutputBuffer(output, false)
+                    }
                 }
             }
         } catch (_: RuntimeException) {

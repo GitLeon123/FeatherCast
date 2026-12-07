@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cwctype>
+#include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -32,13 +34,39 @@ struct ParseResult {
   ParseStatus status = ParseStatus::InvalidDocument;
 };
 
+inline std::optional<std::wstring> Utf8ToWideStrict(std::string_view utf8) {
+  if (utf8.empty()) return std::wstring{};
+  if (utf8.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
+    return std::nullopt;
+  }
+  const int needed = MultiByteToWideChar(
+      CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(),
+      static_cast<int>(utf8.size()), nullptr, 0);
+  if (needed <= 0) return std::nullopt;
+  std::wstring wide(static_cast<std::size_t>(needed), L'\0');
+  if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(),
+                          static_cast<int>(utf8.size()), wide.data(),
+                          needed) != needed) {
+    return std::nullopt;
+  }
+  return wide;
+}
+
 // The one snippets.json parser (snippets_io::Load reads files through it).
-// The document must be an object with a "snippets" array. A single entry
-// without a non-blank keyword, name, and text rejects the whole file, so a
-// later save can never silently drop it. Keyword and name are trimmed; the
-// text is kept verbatim.
+// The document must be valid UTF-8 and an object with a "snippets" array. A
+// single entry without a non-blank keyword, name, and text rejects the whole
+// file, so a later save can never silently drop it. Keyword and name are
+// trimmed; the text is kept verbatim.
 inline ParseResult ParseSnippetsDocument(std::string_view document) {
   ParseResult result;
+  if (!document.empty()) {
+    if (document.size() >
+            static_cast<std::size_t>((std::numeric_limits<int>::max)()) ||
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, document.data(),
+                            static_cast<int>(document.size()), nullptr, 0) <= 0) {
+      return result;
+    }
+  }
   const auto root = json::Parse(document);
   const auto* items = root && root->type == json::Value::Type::Object
                           ? root->Find("snippets")
@@ -49,7 +77,9 @@ inline ParseResult ParseSnippetsDocument(std::string_view document) {
                  std::wstring& output) {
     const auto* value = object.Find(key);
     if (!value || value->type != json::Value::Type::String) return false;
-    output = extensions::Utf8ToWide(value->str);
+    auto wide = Utf8ToWideStrict(value->str);
+    if (!wide) return false;
+    output = std::move(*wide);
     return true;
   };
   for (const auto& value : items->array) {

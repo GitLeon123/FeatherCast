@@ -229,6 +229,18 @@ class Executor {
       if (it != state->activeIds.end()) state->activeIds.erase(it);
       slot->exited = true;
     };
+    const auto detachSelfLocked = [&]() -> std::jthread {
+      finishLocked();
+      std::jthread self;
+      if (!state->stopping) {
+        auto it = std::find(state->slots.begin(), state->slots.end(), slot);
+        if (it != state->slots.end()) {
+          self = std::move((*it)->thread);
+          state->slots.erase(it);
+        }
+      }
+      return self;
+    };
     {
       std::lock_guard lock(state->mutex);
       state->activeIds.push_back(selfId);
@@ -256,7 +268,9 @@ class Executor {
           if (ranTask && state->liveWorkers == 1 && state->idleHandler) {
             idleCallback = state->idleHandler;
           } else {
-            finishLocked();
+            std::jthread self = detachSelfLocked();
+            lock.unlock();
+            if (self.joinable()) self.detach();
             return;
           }
         } else {
@@ -270,13 +284,16 @@ class Executor {
         } catch (...) {
           ReportFailure(*state, std::current_exception());
         }
+        idleCallback = {};
         ranTask = false;
-        std::lock_guard lock(state->mutex);
+        std::unique_lock lock(state->mutex);
         if (!state->tasks.empty() && !stopToken.stop_requested() &&
             (!state->stopping || state->drain)) {
           continue;
         }
-        finishLocked();
+        std::jthread self = detachSelfLocked();
+        lock.unlock();
+        if (self.joinable()) self.detach();
         return;
       }
       ranTask = true;

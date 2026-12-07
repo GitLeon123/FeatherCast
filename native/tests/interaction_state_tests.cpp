@@ -2,6 +2,7 @@
 #include "motion.hpp"
 #include "test_framework.hpp"
 #include "ui_state.hpp"
+#include "window_layout.hpp"
 
 #include <string>
 
@@ -475,6 +476,66 @@ int main() {
     assert(state.query.empty() && state.caret == 0 && state.selected == 0);
     feathercast::ui::OverlayController::UndoQueryEdit(state);
     assert(state.query == L"chr" && state.caret == 3);
+  }
+
+  {
+    // Undo/redo history must stay isolated across browse/action sub-views.
+    feathercast::ui::OverlayState state;
+    feathercast::ui::OverlayController::ResetForShow(
+        state, feathercast::app::View::Search);
+    feathercast::ui::OverlayController::RecordUserEdit(
+        state, feathercast::ui::QueryEditKind::Typing);
+    state.query = L"root";
+    state.caret = 4;
+
+    feathercast::ui::OverlayController::EnterBrowse(
+        state, feathercast::app::BrowseView::Clipboard, L"clip");
+    assert(state.query.empty());
+    assert(state.queryUndo.empty() && state.queryRedo.empty());
+    // Ctrl+Z inside a fresh sub-view must not pull the root query in.
+    feathercast::ui::OverlayController::UndoQueryEdit(state);
+    assert(state.query.empty());
+
+    feathercast::ui::OverlayController::RecordUserEdit(
+        state, feathercast::ui::QueryEditKind::Typing);
+    state.query = L"sub";
+    state.caret = 3;
+    feathercast::ui::OverlayController::RestoreNavigation(state);
+    assert(state.query == L"root" && state.caret == 4);
+    assert(!state.queryUndo.empty());
+    // Ctrl+Z back at root undoes the root edit, never restoring sub-view text.
+    feathercast::ui::OverlayController::UndoQueryEdit(state);
+    assert(state.query.empty());
+
+    feathercast::app::DisplayItem target;
+    target.MutableApp().id = L"app:test";
+    feathercast::ui::OverlayController::RecordUserEdit(
+        state, feathercast::ui::QueryEditKind::Typing);
+    state.query = L"calc";
+    state.caret = 4;
+    feathercast::ui::OverlayController::EnterAction(state, target, L"app:test");
+    assert(state.query.empty() && state.queryUndo.empty());
+    feathercast::ui::OverlayController::UndoQueryEdit(state);
+    assert(state.query.empty());
+    feathercast::ui::OverlayController::RestoreNavigation(state);
+    assert(state.query == L"calc");
+
+    // SettingsController::CycleFocus handles large negative deltas cleanly.
+    feathercast::ui::SettingsState settingsState;
+    settingsState.focusIndex = 1;
+    feathercast::ui::SettingsController::CycleFocus(settingsState, -13, 5);
+    assert(settingsState.focusIndex == 3);
+    feathercast::ui::SettingsController::CycleFocus(settingsState, -5, 5);
+    assert(settingsState.focusIndex == 3);
+
+    // Inverted work-area bounds must not trigger std::clamp UB.
+    const feathercast::window_layout::Rect inverted{200, 300, 100, 150};
+    const feathercast::window_layout::Rect moved =
+        feathercast::window_layout::Compute(
+            feathercast::window_layout::Layout::NextDisplay,
+            {0, 0, 500, 400}, {0, 0, 1920, 1080}, inverted);
+    assert(moved.left == 200 && moved.top == 300 &&
+           moved.Width() == 0 && moved.Height() == 0);
   }
 
   return 0;

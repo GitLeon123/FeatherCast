@@ -121,6 +121,14 @@ void TestJson() {
          "{\"a b\":[1,\"c, d\"],\"e\":[]}");
   // Escaped quotes inside strings do not end the string.
   assert(text::ReformatJson("[\"x\\\"y\" , 1]", false) == "[\"x\\\"y\",1]");
+  // Strict RFC 8259 number grammar and UTF-8 validation in DOM-free CheckJson.
+  for (const char* invalid :
+       {"{\"a\": 01}", "{\"b\": .5}", "{\"c\": 1.}", "[-01]", "[+1]",
+        "[1e+]", "{\"s\": \"Gr\xFC\xDF" "e\"}"}) {
+    assert(!text::CheckJson(invalid).valid);
+  }
+  const auto badNum = text::Evaluate(L"json {\"a\": 01}");
+  assert(badNum.size() == 1 && badNum[0].stableId == L"text-json-invalid");
 }
 
 void TestPreview() {
@@ -247,6 +255,12 @@ void TestColors() {
   assert(color::Evaluate(L"hsla(-90, 100%, 50%, 0.25)")[2].value ==
          L"hsla(270, 100%, 50%, 0.25)");
   assert(color::Evaluate(L"hsl(0, 0%, 100%)")[0].value == L"#ffffff");
+  // Hues near 360 or tiny negative hues wrap cleanly to 0 rather than 360.
+  assert(color::Evaluate(L"hsl(359.96, 100%, 50%)")[2].value == L"hsl(0, 100%, 50%)");
+  assert(color::Evaluate(L"hsl(-0.01, 100%, 50%)")[2].value == L"hsl(0, 100%, 50%)");
+  assert(color::Evaluate(L"hsl(-1e-16, 100%, 50%)")[2].value == L"hsl(0, 100%, 50%)");
+  assert(color::Evaluate(L"hsl(360, 100%, 50%)")[2].value == L"hsl(0, 100%, 50%)");
+  assert(color::Evaluate(L"hsl(359.9, 100%, 50%)")[2].value == L"hsl(359.9, 100%, 50%)");
 
   for (const auto* rejected :
        {L"#12", L"#ff88000", L"#ggg", L"red", L"hello world", L"rgb(256, 0, 0)",
@@ -336,26 +350,34 @@ std::shared_ptr<feathercast::app::SearchSnapshot> MakeSnapshot() {
     searchable.id = item.Key();
     searchable.name = item.Name();
     searchable.kind = kind;
-    searchable.source = item.app.source;
+    searchable.source = item.App().source;
     searchable.aliases = std::move(aliases);
-    snapshot->pool.push_back(item);
+    const auto index = snapshot->AddToPool(std::move(item));
     snapshot->searchItems.push_back(feathercast::core::PrepareSearchItem(searchable));
-    if (kind == L"app") snapshot->appItems.push_back(std::move(item));
+    if (kind == L"app") snapshot->appItems.push_back(index);
   };
   DisplayItem notepad;
-  notepad.app.id = L"app:notepad";
-  notepad.app.name = L"Notepad";
-  notepad.app.source = L"shortcut";
+  {
+    auto& app = notepad.MutableApp();
+    app.id = L"app:notepad";
+    app.name = L"Notepad";
+    app.source = L"shortcut";
+  }
   add(notepad, L"app");
   DisplayItem editor;
-  editor.app.id = L"app:editor";
-  editor.app.name = L"Visual Editor";
-  editor.app.source = L"shortcut";
+  {
+    auto& app = editor.MutableApp();
+    app.id = L"app:editor";
+    app.name = L"Visual Editor";
+    app.source = L"shortcut";
+  }
   add(editor, L"app", {L"ve"});
   DisplayItem window;
-  window.isWindow = true;
-  window.window.hwnd = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(0x1234));
-  window.window.name = L"ve";
+  {
+    auto& win = window.MutableWindow();
+    win.hwnd = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(0x1234));
+    win.name = L"ve";
+  }
   add(window, L"window");
   return snapshot;
 }
@@ -382,16 +404,16 @@ void TestPipeline() {
   assert(UniqueSectionTitles(results));
   assert(!results.sections.empty() && results.sections.back().title == L"Search the web");
   const auto& fallback = results.sections.back().items.at(0);
-  assert(fallback.isWebSearch);
-  assert(fallback.webSearchUrl == L"https://www.google.com/search?q=zzqx+unknown");
-  assert(fallback.webSearchLabel == L"Search Google for “zzqx unknown”");
+  assert(fallback.IsWebSearch());
+  assert(fallback.WebSearchUrl() == L"https://www.google.com/search?q=zzqx+unknown");
+  assert(fallback.WebSearchLabel() == L"Search Google for “zzqx unknown”");
 
   request.webSearchFallback = false;
   assert(!FindSection(ComputeResults(request), L"Search the web"));
   request.webSearchFallback = true;
   request.webSearchFallbackEngine = L"removed";
   results = ComputeResults(request);
-  assert(FindSection(results, L"Search the web")->items.at(0).webSearchUrl ==
+  assert(FindSection(results, L"Search the web")->items.at(0).WebSearchUrl() ==
          L"https://duckduckgo.com/?q=zzqx+unknown");
   request.searchEngines.clear();
   assert(!FindSection(ComputeResults(request), L"Search the web"));
@@ -410,30 +432,30 @@ void TestPipeline() {
   results = ComputeResults(request);
   const auto* keyword = FindSection(results, L"Web Search");
   assert(keyword && keyword->items.size() == 1);
-  assert(keyword->items[0].webSearchUrl ==
+  assert(keyword->items[0].WebSearchUrl() ==
          L"https://search.example.org/?q=a+b&echo=a+b");
-  assert(keyword->items[0].webSearchLabel == L"Search Example for “a b”");
+  assert(keyword->items[0].WebSearchLabel() == L"Search Example for “a b”");
 
   // Color and text utilities.
   results = ComputeResults(MakeRequest(snapshot, L"#ff8800"));
   const auto* colors = FindSection(results, L"Color");
   assert(colors && colors->items.size() == 3);
-  assert(colors->items[0].utility &&
-         colors->items[0].utility->kind == feathercast::app::UtilityKind::Color);
-  assert(colors->items[0].utility->swatch == 0xFF8800FFu);
-  assert(colors->items[1].utility->value == L"rgb(255, 136, 0)");
+  assert(colors->items[0].HasUtility() &&
+         colors->items[0].Utility().kind == feathercast::app::UtilityKind::Color);
+  assert(colors->items[0].Utility().swatch == 0xFF8800FFu);
+  assert(colors->items[1].Utility().value == L"rgb(255, 136, 0)");
   results = ComputeResults(MakeRequest(snapshot, L"hash hello"));
   const auto* utilities = FindSection(results, L"Utilities");
   assert(utilities && utilities->items.size() == 3);
-  assert(utilities->items[0].utility->kind == feathercast::app::UtilityKind::Text);
-  assert(utilities->items[0].utility->detail == L"SHA-256 of 5 bytes (UTF-8)");
-  assert(!utilities->items[0].utility->swatch);
+  assert(utilities->items[0].Utility().kind == feathercast::app::UtilityKind::Text);
+  assert(utilities->items[0].Utility().detail == L"SHA-256 of 5 bytes (UTF-8)");
+  assert(!utilities->items[0].Utility().swatch);
 
   // An alias invocation and an exact name match share one "Best match".
   results = ComputeResults(MakeRequest(snapshot, L"ve"));
   assert(UniqueSectionTitles(results));
   assert(results.sections.front().title == L"Best match");
-  assert(results.sections.front().items.front().app.id == L"app:editor");
+  assert(results.sections.front().items.front().App().id == L"app:editor");
 
   // "@" inside a scope is search text, not a request for scope suggestions.
   request = MakeRequest(snapshot, L"@");
@@ -443,7 +465,7 @@ void TestPipeline() {
   results = ComputeResults(request);
   assert(!FindSection(results, L"Search scopes"));
   assert(!FindSection(results, L"Search the web"));
-  for (const auto& item : results.flatItems) assert(!item.isCapability);
+  for (const auto& item : results.flatItems) assert(!item.IsCapability());
 }
 
 }  // namespace

@@ -73,10 +73,9 @@ class PerformanceGovernor {
 
   void Initialize(HardwareProfile profile) noexcept {
     profile_ = profile;
-    lowEnd_.store(IsConstrained(profile), std::memory_order_release);
-    tier_.store((profile.warpRendering || IsConstrained(profile))
-                    ? QualityTier::Reduced
-                    : QualityTier::Full,
+    const bool capped = profile.warpRendering || IsConstrained(profile);
+    lowEnd_.store(capped, std::memory_order_release);
+    tier_.store(capped ? QualityTier::Reduced : QualityTier::Full,
                 std::memory_order_release);
     goodSamples_.store(0, std::memory_order_release);
   }
@@ -163,6 +162,13 @@ class PerformanceGovernor {
         current = QualityTier::Reduced;
         tier_.store(current, std::memory_order_release);
       }
+      return current;
+    }
+    // Constrained hardware and WARP software rendering stay capped at Reduced
+    // so calm UI turns cannot silently re-enable motion blur or heavy prewarm.
+    if (current == QualityTier::Reduced &&
+        lowEnd_.load(std::memory_order_acquire)) {
+      goodSamples_.store(0, std::memory_order_release);
       return current;
     }
 

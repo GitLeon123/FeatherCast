@@ -27,6 +27,7 @@ struct ManagerData {
   std::wstring snippetsMessage;
   std::wstring quicklinksMessage;
   std::wstring settingsMessage;
+  std::vector<std::wstring> reservedShortcuts;
 };
 
 struct ManagerCallbacks {

@@ -18,14 +18,15 @@ int main() {
   using namespace feathercast;
   auto snapshot = std::make_shared<app::SearchSnapshot>();
   app::DisplayItem appItem;
-  appItem.app.id = L"app:vue";
-  appItem.app.name = L"Vue Editor";
-  appItem.app.source = L"start-menu";
-  appItem.app.launchType = app::LaunchType::Exe;
+  auto& app = appItem.MutableApp();
+  app.id = L"app:vue";
+  app.name = L"Vue Editor";
+  app.source = L"start-menu";
+  app.launchType = app::LaunchType::Exe;
   snapshot->pool.push_back(appItem);
   core::SearchItem searchApp;
-  searchApp.id = appItem.app.id;
-  searchApp.name = appItem.app.name;
+  searchApp.id = app.id;
+  searchApp.name = app.name;
   searchApp.kind = L"app";
   snapshot->searchItems.push_back(core::PrepareSearchItem(searchApp));
   const std::map<std::wstring, std::wstring> aliases{{L"volume-up", L"vu"}, {L"volume-down", L"2+2"}};
@@ -39,20 +40,20 @@ int main() {
   request.query = L"vu";
   auto result = search_pipeline::ComputeResults(request);
   assert(!result.flatItems.empty());
-  assert(result.flatItems.front().commandStableId == L"volume-up");
+  assert(result.flatItems.front().CommandStableId() == L"volume-up");
 
   request.query = L"2+2";
   result = search_pipeline::ComputeResults(request);
-  assert(result.flatItems.front().commandStableId == L"volume-down");
+  assert(result.flatItems.front().CommandStableId() == L"volume-down");
   request.query = L"vol";
   result = search_pipeline::ComputeResults(request);
   assert(std::any_of(result.flatItems.begin(), result.flatItems.end(), [](const auto& item) {
-    return item.commandStableId == L"volume-up";
+    return item.CommandStableId() == L"volume-up";
   }));
   request.query = L"vu";
   request.preferredInvocationKey = appItem.InvocationKey();
   result = search_pipeline::ComputeResults(request);
-  assert(result.flatItems.front().commandStableId == L"volume-up");
+  assert(result.flatItems.front().CommandStableId() == L"volume-up");
 
   {
     // A window whose title starts with the query is promoted next to the
@@ -67,28 +68,43 @@ int main() {
     const auto rank = [&](const std::wstring& windowTitle) {
       auto rankSnapshot = std::make_shared<app::SearchSnapshot>();
       app::DisplayItem rankedApp;
-      rankedApp.app.id = L"app:mail";
-      rankedApp.app.name = L"Mail Inbox App";
-      rankedApp.app.source = L"start-menu";
-      rankedApp.app.launchType = app::LaunchType::Exe;
+      {
+        auto& a = rankedApp.MutableApp();
+        a.id = L"app:mail";
+        a.name = L"Mail Inbox App";
+        a.source = L"start-menu";
+        a.launchType = app::LaunchType::Exe;
+      }
       app::DisplayItem rankedFile;
-      rankedFile.app.id = L"file:inbox";
-      rankedFile.app.name = L"inbox notes.txt";
-      rankedFile.app.path = L"C:\\Users\\test\\inbox notes.txt";
-      rankedFile.app.source = L"file";
+      {
+        auto& f = rankedFile.MutableApp();
+        f.id = L"file:inbox";
+        f.name = L"inbox notes.txt";
+        f.path = L"C:\\Users\\test\\inbox notes.txt";
+        f.source = L"file";
+      }
       app::DisplayItem rankedWindow;
-      rankedWindow.isWindow = true;
-      rankedWindow.window.name = windowTitle;
-      rankedWindow.window.processName = L"mail.exe";
+      {
+        auto& w = rankedWindow.MutableWindow();
+        w.name = windowTitle;
+        w.processName = L"mail.exe";
+      }
       for (const auto* item : {&rankedApp, &rankedFile, &rankedWindow}) {
         rankSnapshot->pool.push_back(*item);
         core::SearchItem searchItem;
-        searchItem.id = item->isWindow ? L"win:1" : item->app.id;
-        searchItem.name = item->isWindow ? item->window.name : item->app.name;
-        searchItem.kind = item->isWindow ? L"window" : L"app";
-        searchItem.source = item->isWindow ? L"" : item->app.source;
-        searchItem.path = item->app.path;
-        if (item->isWindow) searchItem.processName = item->window.processName;
+        if (const auto* win = item->TryWindow()) {
+          searchItem.id = L"win:1";
+          searchItem.name = win->name;
+          searchItem.kind = L"window";
+          searchItem.processName = win->processName;
+        } else {
+          const auto& entry = item->App();
+          searchItem.id = entry.id;
+          searchItem.name = entry.name;
+          searchItem.kind = L"app";
+          searchItem.source = entry.source;
+          searchItem.path = entry.path;
+        }
         rankSnapshot->searchItems.push_back(core::PrepareSearchItem(searchItem));
       }
       app::QueryRequest rankRequest;
@@ -116,8 +132,8 @@ int main() {
   const auto loaded = settings::ParseSettingsDocument(settings::SerializeSettings(settings));
   assert(loaded.value.searchLearningEnabled);
   assert(loaded.value.learnedQueryActions == settings.learnedQueryActions);
-  settings.recentApps.push_back(appItem.app.id);
-  settings.usageStats[appItem.app.id] = {10, 123};
+  settings.recentApps.push_back(appItem.App().id);
+  settings.usageStats[appItem.App().id] = {10, 123};
   search_preferences::Reset(settings, appItem);
   assert(settings.learnedQueryActions.empty());
   assert(settings.learnedQueryRecency.empty());

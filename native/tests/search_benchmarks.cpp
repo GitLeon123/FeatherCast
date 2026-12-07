@@ -82,7 +82,7 @@ std::uint64_t ResultChecksum(
     append(section.title);
     for (const auto& item : section.items) {
       append(item.Key());
-      append(std::to_wstring(item.hiddenResultCount));
+      append(std::to_wstring(item.HiddenResultCount()));
     }
   }
   return checksum;
@@ -96,15 +96,16 @@ double RunPipeline(size_t count, int iterations,
   snapshot->searchItems.reserve(count);
   for (size_t i = 0; i < count; ++i) {
     app::DisplayItem display;
-    display.app.id = L"item:" + std::to_wstring(i);
-    display.app.name = L"Application " + std::to_wstring(i);
-    display.app.path = L"C:\\Fixture\\Application" + std::to_wstring(i) + L".exe";
-    display.app.source = i % 50 == 0 ? L"start-menu" : L"file";
-    display.app.isGame = i % 100 == 0;
+    auto& app = display.MutableApp();
+    app.id = L"item:" + std::to_wstring(i);
+    app.name = L"Application " + std::to_wstring(i);
+    app.path = L"C:\\Fixture\\Application" + std::to_wstring(i) + L".exe";
+    app.source = i % 50 == 0 ? L"start-menu" : L"file";
+    app.isGame = i % 100 == 0;
     core::SearchItem item;
-    item.id = display.app.id;
-    item.name = display.app.name;
-    item.targetPath = display.app.path;
+    item.id = app.id;
+    item.name = app.name;
+    item.targetPath = app.path;
     item.keywords = {L"application", L"tool"};
     item.usageCount = static_cast<int>(i % 100);
     snapshot->pool.push_back(std::move(display));

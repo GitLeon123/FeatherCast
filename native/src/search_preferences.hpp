@@ -13,8 +13,9 @@ inline constexpr std::size_t kMaximumChoices = feathercast::settings::kMaximumLe
 // confirmed query makes room.
 inline void Remember(app::Settings& settings, const std::wstring& query,
                      const app::DisplayItem& item) {
-  if (!settings.searchLearningEnabled || item.isAction ||
-      (!item.isCommand && (item.app.id.empty() || item.app.source == L"file"))) {
+  const auto& app = item.App();
+  if (!settings.searchLearningEnabled || item.IsAction() ||
+      (!item.IsCommand() && (app.id.empty() || app.source == L"file"))) {
     return;
   }
   // Normalize turns line breaks into spaces, so check the raw query.
@@ -42,8 +43,8 @@ inline void Reset(app::Settings& settings, const app::DisplayItem& item) {
   feathercast::settings::TrimLearnedQueries(settings);
   std::erase(settings.recentItems, invocation);
   settings.usageStats.erase(invocation);
-  for (const auto& key : {item.app.id, item.app.path,
-                         item.app.launchTarget, item.app.targetPath}) {
+  const auto& app = item.App();
+  for (const auto& key : {app.id, app.path, app.launchTarget, app.targetPath}) {
     if (key.empty()) continue;
     settings.usageStats.erase(key);
     std::erase(settings.recentApps, key);

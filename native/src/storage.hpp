@@ -12,12 +12,15 @@
 #include <algorithm>
 #include <chrono>
 #include <climits>
+#include <cwctype>
 #include <filesystem>
 #include <limits>
 #include <optional>
+#include <stop_token>
 #include <string_view>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <unordered_set>
 #include <vector>
 
@@ -65,6 +68,10 @@ class Statement {
   Statement& operator=(const Statement&) = delete;
 
   bool Prepare(sqlite3* db, const char* sql) {
+    if (stmt_) {
+      sqlite3_finalize(stmt_);
+      stmt_ = nullptr;
+    }
     return sqlite3_prepare_v2(db, sql, -1, &stmt_, nullptr) == SQLITE_OK;
   }
 
@@ -81,7 +88,8 @@ class Storage {
   Storage(const Storage&) = delete;
   Storage& operator=(const Storage&) = delete;
 
-  bool Open(const std::filesystem::path& path) {
+  bool Open(const std::filesystem::path& path,
+            bool skipIntegrityCheck = false) {
     Close();
     recoveredFromCorruption_ = false;
     quarantinedPath_.clear();
@@ -89,7 +97,7 @@ class Storage {
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);
 
-    if (OpenOnce(path)) return true;
+    if (OpenOnce(path, skipIntegrityCheck)) return true;
     const int failureCode = lastError_.code;
     Close();
     if (failureCode != SQLITE_CORRUPT && failureCode != SQLITE_NOTADB) return false;
@@ -117,7 +125,7 @@ class Storage {
     }
 
     lastError_ = {};
-    if (!OpenOnce(path)) return false;
+    if (!OpenOnce(path, false)) return false;
     recoveredFromCorruption_ = true;
     return true;
   }
@@ -127,7 +135,7 @@ class Storage {
   const StorageError& LastError() const { return lastError_; }
 
  private:
-  bool OpenOnce(const std::filesystem::path& path) {
+  bool OpenOnce(const std::filesystem::path& path, bool skipIntegrityCheck) {
     if (sqlite3_open16(path.c_str(), &db_) != SQLITE_OK) {
       CaptureError();
       Close();
@@ -142,7 +150,7 @@ class Storage {
     Exec("PRAGMA journal_size_limit=2097152;");
     Exec("PRAGMA temp_store=MEMORY;");
     Exec("PRAGMA mmap_size=0;");
-    if (!IntegrityCheck()) {
+    if (!skipIntegrityCheck && !IntegrityCheck()) {
       Close();
       return false;
     }
@@ -302,131 +310,43 @@ class Storage {
     return missing;
   }
 
+  static std::wstring DeriveClipboardPreview(std::wstring_view value,
+                                             std::size_t maxChars = 96) {
+    std::wstring text(value);
+    for (auto& ch : text) {
+      if (ch == L'\r' || ch == L'\n' || ch == L'\t') ch = L' ';
+    }
+    auto first = std::find_if_not(text.begin(), text.end(), [](wchar_t ch) {
+      return std::iswspace(ch) != 0;
+    });
+    auto last = std::find_if_not(text.rbegin(), text.rend(), [](wchar_t ch) {
+      return std::iswspace(ch) != 0;
+    }).base();
+    if (first >= last) return L"";
+    text.assign(first, last);
+    if (text.size() <= maxChars) return text;
+    std::size_t cut = maxChars > 3 ? maxChars - 3 : 0;
+    if (cut > 0 && IS_HIGH_SURROGATE(text[cut - 1])) --cut;
+    return text.substr(0, cut) + L"...";
+  }
+
   bool UpdateFileIndex(
       const std::vector<FileIndexEntry>& entries,
-      const std::vector<std::wstring>& preserveContentRoots = {}) {
-    if (!db_) return false;
-    if (!Exec("BEGIN IMMEDIATE;")) return false;
+      const std::vector<std::wstring>& preserveContentRoots = {},
+      std::stop_token cancelToken = {}) {
+    return UpdateFileIndexImpl(entries, preserveContentRoots,
+                               std::move(cancelToken), false);
+  }
 
-    Statement stmt;
-    if (!stmt.Prepare(db_,
-                      "INSERT INTO file_index "
-                      "(path, name, is_directory, icon_key, last_write_time, size, indexed_at, "
-                      "root, content_state, content_bytes, scan_generation) "
-                      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-                      "ON CONFLICT(path) DO UPDATE SET "
-                      "name=excluded.name, is_directory=excluded.is_directory, "
-                      "icon_key=excluded.icon_key, last_write_time=excluded.last_write_time, "
-                      "size=excluded.size, indexed_at=excluded.indexed_at, root=excluded.root, "
-                      "content_state=excluded.content_state, content_bytes=excluded.content_bytes, "
-                      "scan_generation=excluded.scan_generation "
-                      "RETURNING id;")) {
-      Exec("ROLLBACK;");
-      return false;
-    }
-    Statement stored;
-    Statement removeContent;
-    Statement insertContent;
-    if (!stored.Prepare(db_,
-                        "SELECT last_write_time, size, content_state "
-                        "FROM file_index WHERE path=?;") ||
-        !removeContent.Prepare(
-            db_, "DELETE FROM file_content_fts WHERE rowid=?;") ||
-        !insertContent.Prepare(
-            db_, "INSERT INTO file_content_fts(rowid, content) VALUES (?, ?);")) {
-      Exec("ROLLBACK;");
-      return false;
-    }
-    std::unordered_set<std::wstring> preserveKeys;
-    preserveKeys.reserve(preserveContentRoots.size());
-    for (const auto& root : preserveContentRoots) {
-      preserveKeys.insert(filesystem_semantics::PathKey(root));
-    }
-
-    for (const auto& entry : entries) {
-      // Content the scanner did not re-read is kept only while the stored
-      // row still describes the same file version; anything else would pair
-      // the new metadata with missing or stale text.
-      const bool keepContent =
-          entry.contentUnchanged && StoredContentMatches(stored.get(), entry);
-      const bool contentKnown = !entry.contentUnchanged || keepContent;
-      sqlite3_reset(stmt.get());
-      BindTextStatic(stmt.get(), 1, entry.path);
-      BindTextStatic(stmt.get(), 2, entry.name);
-      sqlite3_bind_int(stmt.get(), 3, entry.isDirectory ? 1 : 0);
-      BindTextStatic(stmt.get(), 4, entry.iconKey);
-      sqlite3_bind_int64(stmt.get(), 5, entry.lastWriteTime);
-      sqlite3_bind_int64(stmt.get(), 6, entry.size);
-      sqlite3_bind_int64(stmt.get(), 7, entry.indexedAt);
-      BindTextStatic(stmt.get(), 8, entry.root);
-      sqlite3_bind_int(stmt.get(), 9, contentKnown ? entry.contentState : 0);
-      sqlite3_bind_int64(stmt.get(), 10, contentKnown ? entry.contentBytes : 0);
-      sqlite3_bind_int64(stmt.get(), 11, entry.scanGeneration);
-      if (sqlite3_step(stmt.get()) != SQLITE_ROW) {
-        sqlite3_reset(stmt.get());
-        Exec("ROLLBACK;");
-        return false;
-      }
-      const auto rowId = sqlite3_column_int64(stmt.get(), 0);
-      sqlite3_reset(stmt.get());
-      const bool preserveContent =
-          !preserveKeys.empty() &&
-          preserveKeys.contains(filesystem_semantics::PathKey(entry.root));
-      if (preserveContent || keepContent) continue;
-      sqlite3_reset(removeContent.get());
-      sqlite3_bind_int64(removeContent.get(), 1, rowId);
-      if (sqlite3_step(removeContent.get()) != SQLITE_DONE) {
-        Exec("ROLLBACK;");
-        return false;
-      }
-      if (!entry.contentText.empty()) {
-        sqlite3_reset(insertContent.get());
-        sqlite3_bind_int64(insertContent.get(), 1, rowId);
-        BindTextStatic(insertContent.get(), 2, entry.contentText);
-        if (sqlite3_step(insertContent.get()) != SQLITE_DONE) {
-          Exec("ROLLBACK;");
-          return false;
-        }
-      }
-    }
-
-    if (!entries.empty()) {
-      Statement cleanupFts;
-      if (!cleanupFts.Prepare(
-              db_,
-              "DELETE FROM file_content_fts WHERE rowid IN "
-              "(SELECT id FROM file_index WHERE indexed_at <> ?);")) {
-        Exec("ROLLBACK;");
-        return false;
-      }
-      sqlite3_bind_int64(cleanupFts.get(), 1, entries.front().indexedAt);
-      if (sqlite3_step(cleanupFts.get()) != SQLITE_DONE) {
-        Exec("ROLLBACK;");
-        return false;
-      }
-      Statement cleanup;
-      if (!cleanup.Prepare(db_, "DELETE FROM file_index WHERE indexed_at <> ?;")) {
-        Exec("ROLLBACK;");
-        return false;
-      }
-      sqlite3_bind_int64(cleanup.get(), 1, entries.front().indexedAt);
-      if (sqlite3_step(cleanup.get()) != SQLITE_DONE) {
-        Exec("ROLLBACK;");
-        return false;
-      }
-    } else if (!Exec("DELETE FROM file_index;")) {
-      Exec("ROLLBACK;");
-      return false;
-    } else if (!Exec("DELETE FROM file_content_fts;")) {
-      Exec("ROLLBACK;");
-      return false;
-    }
-
-    if (!Exec("COMMIT;")) {
-      Exec("ROLLBACK;");
-      return false;
-    }
-    return true;
+  // Same as UpdateFileIndex, additionally freeing each entry's decoded
+  // contentText immediately after it is written to SQLite so callers never
+  // retain up to hundreds of megabytes of raw text after persistence.
+  bool UpdateFileIndexAndReleaseContent(
+      std::vector<FileIndexEntry>& entries,
+      const std::vector<std::wstring>& preserveContentRoots = {},
+      std::stop_token cancelToken = {}) {
+    return UpdateFileIndexImpl(entries, preserveContentRoots,
+                               std::move(cancelToken), true);
   }
 
   bool ReplaceFileIndex(const std::vector<FileIndexEntry>& entries) {
@@ -466,13 +386,20 @@ class Storage {
       const bool encrypted = sqlite3_column_int(stmt.get(), 4) != 0;
       if (encrypted) {
         const auto text = UnprotectText(storedText);
-        const auto preview = UnprotectText(storedPreview);
-        if (!text || !preview) continue;
+        if (!text) continue;
         entry.text = *text;
-        entry.preview = *preview;
+        if (storedPreview.empty()) {
+          entry.preview = DeriveClipboardPreview(entry.text);
+        } else {
+          const auto preview = UnprotectText(storedPreview);
+          if (!preview) continue;
+          entry.preview = *preview;
+        }
       } else {
         entry.text = storedText;
-        entry.preview = storedPreview;
+        entry.preview =
+            storedPreview.empty() ? DeriveClipboardPreview(entry.text)
+                                  : storedPreview;
       }
       entry.capturedAt = sqlite3_column_int64(stmt.get(), 3);
       entry.pinned = sqlite3_column_int(stmt.get(), 5) != 0;
@@ -487,8 +414,18 @@ class Storage {
                                                   size_t limit = 50,
                                                   size_t retentionDays = 0) {
     if (!db_ || text.empty()) return std::nullopt;
+    const std::wstring derivedPreview = DeriveClipboardPreview(text);
+    const std::wstring effectivePreview =
+        preview.empty() ? derivedPreview : preview;
+    const bool storeSeparatePreview =
+        !preview.empty() && preview != derivedPreview;
     const auto protectedText = ProtectText(text);
-    const auto protectedPreview = ProtectText(preview);
+    std::optional<std::wstring> protectedPreview;
+    if (storeSeparatePreview) {
+      protectedPreview = ProtectText(preview);
+    } else {
+      protectedPreview = std::wstring{};
+    }
     const auto contentHash = ContentHash(text);
     if (!protectedText || !protectedPreview || !contentHash) {
       SetError(SQLITE_ERROR, "failed to protect clipboard data");
@@ -567,7 +504,7 @@ class Storage {
       return std::nullopt;
     }
 
-    return ClipboardEntry{id, text, preview, capturedAt, pinned};
+    return ClipboardEntry{id, text, effectivePreview, capturedAt, pinned};
   }
 
   bool PinClipboard(long long id, bool pinned, std::size_t limit,
@@ -867,7 +804,11 @@ class Storage {
       }
       for (const auto& [id, text, preview] : rows) {
         const auto protectedText = ProtectText(text);
-        const auto protectedPreview = ProtectText(preview);
+        const bool storeSeparatePreview =
+            !preview.empty() && preview != DeriveClipboardPreview(text);
+        const std::optional<std::wstring> protectedPreview =
+            storeSeparatePreview ? ProtectText(preview)
+                                 : std::optional<std::wstring>(std::wstring{});
         const auto contentHash = ContentHash(text);
         if (!protectedText || !protectedPreview || !contentHash) {
           SetError(SQLITE_ERROR, "failed to protect clipboard data during migration");
@@ -1059,6 +1000,176 @@ class Storage {
     const int bytes = sqlite3_column_bytes16(stmt, index);
     if (!raw || bytes <= 0) return L"";
     return std::wstring(raw, raw + bytes / static_cast<int>(sizeof(wchar_t)));
+  }
+
+  template <typename EntryVector>
+  bool UpdateFileIndexImpl(
+      EntryVector& entries,
+      const std::vector<std::wstring>& preserveContentRoots,
+      std::stop_token cancelToken, bool releaseContent) {
+    if (!db_) return false;
+    if (cancelToken.stop_requested()) {
+      SetError(SQLITE_INTERRUPT, "file index update cancelled");
+      return false;
+    }
+
+    struct ProgressGuard {
+      sqlite3* db = nullptr;
+      bool active = false;
+      ProgressGuard(sqlite3* database, std::stop_token* token)
+          : db(database), active(database && token && token->stop_possible()) {
+        if (active) {
+          sqlite3_progress_handler(
+              db, 1000,
+              [](void* context) -> int {
+                return static_cast<std::stop_token*>(context)->stop_requested()
+                           ? 1
+                           : 0;
+              },
+              token);
+        }
+      }
+      void Clear() {
+        if (active && db) {
+          sqlite3_progress_handler(db, 0, nullptr, nullptr);
+          active = false;
+        }
+      }
+      ~ProgressGuard() { Clear(); }
+    };
+
+    if (!Exec("BEGIN IMMEDIATE;")) return false;
+    ProgressGuard progress(db_, &cancelToken);
+    auto rollback = [&](bool cancelled = false) {
+      progress.Clear();
+      Exec("ROLLBACK;");
+      if (cancelled) SetError(SQLITE_INTERRUPT, "file index update cancelled");
+      return false;
+    };
+
+    Statement stmt;
+    if (!stmt.Prepare(db_,
+                      "INSERT INTO file_index "
+                      "(path, name, is_directory, icon_key, last_write_time, size, indexed_at, "
+                      "root, content_state, content_bytes, scan_generation) "
+                      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                      "ON CONFLICT(path) DO UPDATE SET "
+                      "name=excluded.name, is_directory=excluded.is_directory, "
+                      "icon_key=excluded.icon_key, last_write_time=excluded.last_write_time, "
+                      "size=excluded.size, indexed_at=excluded.indexed_at, root=excluded.root, "
+                      "content_state=excluded.content_state, content_bytes=excluded.content_bytes, "
+                      "scan_generation=excluded.scan_generation "
+                      "RETURNING id;")) {
+      return rollback();
+    }
+    Statement stored;
+    Statement removeContent;
+    Statement insertContent;
+    if (!stored.Prepare(db_,
+                        "SELECT last_write_time, size, content_state "
+                        "FROM file_index WHERE path=?;") ||
+        !removeContent.Prepare(
+            db_, "DELETE FROM file_content_fts WHERE rowid=?;") ||
+        !insertContent.Prepare(
+            db_, "INSERT INTO file_content_fts(rowid, content) VALUES (?, ?);")) {
+      return rollback();
+    }
+    std::unordered_set<std::wstring> preserveKeys;
+    preserveKeys.reserve(preserveContentRoots.size());
+    for (const auto& root : preserveContentRoots) {
+      preserveKeys.insert(filesystem_semantics::PathKey(root));
+    }
+
+    for (auto& entry : entries) {
+      if (cancelToken.stop_requested()) return rollback(true);
+      // Content the scanner did not re-read is kept only while the stored
+      // row still describes the same file version; anything else would pair
+      // the new metadata with missing or stale text.
+      const bool keepContent =
+          entry.contentUnchanged && StoredContentMatches(stored.get(), entry);
+      const bool contentKnown = !entry.contentUnchanged || keepContent;
+      sqlite3_reset(stmt.get());
+      BindTextStatic(stmt.get(), 1, entry.path);
+      BindTextStatic(stmt.get(), 2, entry.name);
+      sqlite3_bind_int(stmt.get(), 3, entry.isDirectory ? 1 : 0);
+      BindTextStatic(stmt.get(), 4, entry.iconKey);
+      sqlite3_bind_int64(stmt.get(), 5, entry.lastWriteTime);
+      sqlite3_bind_int64(stmt.get(), 6, entry.size);
+      sqlite3_bind_int64(stmt.get(), 7, entry.indexedAt);
+      BindTextStatic(stmt.get(), 8, entry.root);
+      sqlite3_bind_int(stmt.get(), 9, contentKnown ? entry.contentState : 0);
+      sqlite3_bind_int64(stmt.get(), 10, contentKnown ? entry.contentBytes : 0);
+      sqlite3_bind_int64(stmt.get(), 11, entry.scanGeneration);
+      if (sqlite3_step(stmt.get()) != SQLITE_ROW) {
+        sqlite3_reset(stmt.get());
+        return rollback(cancelToken.stop_requested());
+      }
+      const auto rowId = sqlite3_column_int64(stmt.get(), 0);
+      sqlite3_reset(stmt.get());
+      const bool preserveContent =
+          !preserveKeys.empty() &&
+          preserveKeys.contains(filesystem_semantics::PathKey(entry.root));
+      if (preserveContent || keepContent) {
+        if constexpr (!std::is_const_v<EntryVector>) {
+          if (releaseContent) std::wstring{}.swap(entry.contentText);
+        }
+        continue;
+      }
+      sqlite3_reset(removeContent.get());
+      sqlite3_bind_int64(removeContent.get(), 1, rowId);
+      if (sqlite3_step(removeContent.get()) != SQLITE_DONE) {
+        return rollback(cancelToken.stop_requested());
+      }
+      if (!entry.contentText.empty()) {
+        sqlite3_reset(insertContent.get());
+        sqlite3_bind_int64(insertContent.get(), 1, rowId);
+        BindTextStatic(insertContent.get(), 2, entry.contentText);
+        const int step = sqlite3_step(insertContent.get());
+        sqlite3_reset(insertContent.get());
+        sqlite3_clear_bindings(insertContent.get());
+        if (step != SQLITE_DONE) {
+          return rollback(cancelToken.stop_requested());
+        }
+        if constexpr (!std::is_const_v<EntryVector>) {
+          if (releaseContent) std::wstring{}.swap(entry.contentText);
+        }
+      }
+    }
+
+    if (cancelToken.stop_requested()) return rollback(true);
+    if (!entries.empty()) {
+      Statement cleanupFts;
+      if (!cleanupFts.Prepare(
+              db_,
+              "DELETE FROM file_content_fts WHERE rowid IN "
+              "(SELECT id FROM file_index WHERE indexed_at <> ?);")) {
+        return rollback(cancelToken.stop_requested());
+      }
+      sqlite3_bind_int64(cleanupFts.get(), 1, entries.front().indexedAt);
+      if (sqlite3_step(cleanupFts.get()) != SQLITE_DONE) {
+        return rollback(cancelToken.stop_requested());
+      }
+      Statement cleanup;
+      if (!cleanup.Prepare(db_, "DELETE FROM file_index WHERE indexed_at <> ?;")) {
+        return rollback(cancelToken.stop_requested());
+      }
+      sqlite3_bind_int64(cleanup.get(), 1, entries.front().indexedAt);
+      if (sqlite3_step(cleanup.get()) != SQLITE_DONE) {
+        return rollback(cancelToken.stop_requested());
+      }
+    } else if (!Exec("DELETE FROM file_index;")) {
+      return rollback(cancelToken.stop_requested());
+    } else if (!Exec("DELETE FROM file_content_fts;")) {
+      return rollback(cancelToken.stop_requested());
+    }
+
+    if (cancelToken.stop_requested()) return rollback(true);
+    progress.Clear();
+    if (!Exec("COMMIT;")) {
+      Exec("ROLLBACK;");
+      return false;
+    }
+    return true;
   }
 
   // `stored` selects last_write_time, size and content_state by path.

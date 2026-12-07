@@ -6,13 +6,13 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <map>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <optional>
 #include <set>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -259,9 +259,11 @@ struct ParseResult {
   int documentVersion = 0;
 };
 
-inline std::string JsonEscape(const std::wstring& value) {
+namespace detail {
+
+inline void AppendJsonEscaped(std::string& out, const std::wstring& value) {
   const std::string in = feathercast::extensions::WideToUtf8(value);
-  std::string out;
+  out.reserve(out.size() + in.size());
   for (const char ch : in) {
     if (ch == '\\' || ch == '"') {
       out.push_back('\\');
@@ -273,13 +275,35 @@ inline std::string JsonEscape(const std::wstring& value) {
     } else if (ch == '\t') {
       out += "\\t";
     } else if (static_cast<unsigned char>(ch) < 0x20) {
-      char buf[8]{};
-      std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(ch));
-      out += buf;
+      static constexpr char kHex[] = "0123456789abcdef";
+      const auto byte = static_cast<unsigned char>(ch);
+      out += "\\u00";
+      out.push_back(kHex[byte >> 4]);
+      out.push_back(kHex[byte & 0x0F]);
     } else {
       out.push_back(ch);
     }
   }
+}
+
+template <typename Integer>
+inline void AppendInt(std::string& out, Integer value) {
+  char buf[32]{};
+  const auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), value);
+  if (ec == std::errc{}) out.append(buf, end);
+}
+
+inline void AppendQuoted(std::string& out, const std::wstring& value) {
+  out.push_back('"');
+  AppendJsonEscaped(out, value);
+  out.push_back('"');
+}
+
+}  // namespace detail
+
+inline std::string JsonEscape(const std::wstring& value) {
+  std::string out;
+  detail::AppendJsonEscaped(out, value);
   return out;
 }
 
@@ -592,171 +616,191 @@ inline Settings ParseSettings(const std::string& text) {
 
 namespace detail {
 
-inline void WriteStringArray(std::ostringstream& out, const std::vector<std::wstring>& values) {
-  out << "[";
+inline void WriteStringArray(std::string& out, const std::vector<std::wstring>& values) {
+  out.push_back('[');
   for (size_t i = 0; i < values.size(); ++i) {
-    if (i) out << ", ";
-    out << "\"" << JsonEscape(values[i]) << "\"";
+    if (i) out += ", ";
+    AppendQuoted(out, values[i]);
   }
-  out << "]";
+  out.push_back(']');
 }
 
-inline void WriteStringObject(std::ostringstream& out, const std::map<std::wstring, std::wstring>& values) {
-  out << "{";
+inline void WriteStringObject(std::string& out, const std::map<std::wstring, std::wstring>& values) {
+  out.push_back('{');
   bool first = true;
   for (const auto& [key, value] : values) {
-    if (!first) out << ", ";
+    if (!first) out += ", ";
     first = false;
-    out << "\"" << JsonEscape(key) << "\": \"" << JsonEscape(value) << "\"";
+    AppendQuoted(out, key);
+    out += ": ";
+    AppendQuoted(out, value);
   }
-  out << "}";
+  out.push_back('}');
 }
 
 }  // namespace detail
 
 inline std::string SerializeSettings(const Settings& settings) {
-  std::ostringstream out;
-  out << "{\n";
-  out << "  \"schemaVersion\": " << kCurrentSettingsSchemaVersion << ",\n";
-  out << "  \"shortcut\": \"" << JsonEscape(settings.shortcut) << "\",\n";
-  out << "  \"screenshotFullscreenShortcut\": \""
-      << JsonEscape(settings.screenshotFullscreenShortcut) << "\",\n";
-  out << "  \"screenshotRegionShortcut\": \""
-      << JsonEscape(settings.screenshotRegionShortcut) << "\",\n";
-  out << "  \"recordFullscreenShortcut\": \""
-      << JsonEscape(settings.recordFullscreenShortcut) << "\",\n";
-  out << "  \"recordRegionShortcut\": \""
-      << JsonEscape(settings.recordRegionShortcut) << "\",\n";
-  out << "  \"recentApps\": ";
-  detail::WriteStringArray(out, settings.recentApps);
-  out << ",\n";
-  out << "  \"pinnedApps\": ";
-  detail::WriteStringArray(out, settings.pinnedApps);
-  out << ",\n";
-  out << "  \"hiddenApps\": ";
-  detail::WriteStringArray(out, settings.hiddenApps);
-  out << ",\n";
-  out << "  \"appAliases\": ";
-  detail::WriteStringObject(out, settings.appAliases);
-  out << ",\n";
-  out << "  \"commandAliases\": ";
-  detail::WriteStringObject(out, settings.commandAliases);
-  out << ",\n";
-  out << "  \"pinnedItems\": ";
-  detail::WriteStringArray(out, settings.pinnedItems);
-  out << ",\n";
-  out << "  \"recentItems\": ";
-  detail::WriteStringArray(out, settings.recentItems);
-  out << ",\n";
-  out << "  \"searchLearningEnabled\": "
-      << (settings.searchLearningEnabled ? "true" : "false") << ",\n";
-  out << "  \"learnedQueryActions\": ";
-  detail::WriteStringObject(out, settings.learnedQueryActions);
-  out << ",\n";
-  out << "  \"learnedQueryRecency\": {";
+  std::string out;
+  out.reserve(2048);
+  const auto appendBool = [&](std::string_view key, bool value) {
+    out += "  \"";
+    out += key;
+    out += "\": ";
+    out += value ? "true" : "false";
+    out += ",\n";
+  };
+  const auto appendIntField = [&](std::string_view key, auto value) {
+    out += "  \"";
+    out += key;
+    out += "\": ";
+    detail::AppendInt(out, value);
+    out += ",\n";
+  };
+  const auto appendStringField = [&](std::string_view key, const std::wstring& value) {
+    out += "  \"";
+    out += key;
+    out += "\": ";
+    detail::AppendQuoted(out, value);
+    out += ",\n";
+  };
+  const auto appendArrayField = [&](std::string_view key, const std::vector<std::wstring>& values) {
+    out += "  \"";
+    out += key;
+    out += "\": ";
+    detail::WriteStringArray(out, values);
+    out += ",\n";
+  };
+  const auto appendObjectField = [&](std::string_view key, const std::map<std::wstring, std::wstring>& values) {
+    out += "  \"";
+    out += key;
+    out += "\": ";
+    detail::WriteStringObject(out, values);
+    out += ",\n";
+  };
+
+  out += "{\n";
+  appendIntField("schemaVersion", kCurrentSettingsSchemaVersion);
+  appendStringField("shortcut", settings.shortcut);
+  appendStringField("screenshotFullscreenShortcut", settings.screenshotFullscreenShortcut);
+  appendStringField("screenshotRegionShortcut", settings.screenshotRegionShortcut);
+  appendStringField("recordFullscreenShortcut", settings.recordFullscreenShortcut);
+  appendStringField("recordRegionShortcut", settings.recordRegionShortcut);
+  appendArrayField("recentApps", settings.recentApps);
+  appendArrayField("pinnedApps", settings.pinnedApps);
+  appendArrayField("hiddenApps", settings.hiddenApps);
+  appendObjectField("appAliases", settings.appAliases);
+  appendObjectField("commandAliases", settings.commandAliases);
+  appendArrayField("pinnedItems", settings.pinnedItems);
+  appendArrayField("recentItems", settings.recentItems);
+  appendBool("searchLearningEnabled", settings.searchLearningEnabled);
+  appendObjectField("learnedQueryActions", settings.learnedQueryActions);
+  out += "  \"learnedQueryRecency\": {";
   {
     bool first = true;
     for (const auto& [query, stamp] : settings.learnedQueryRecency) {
       if (!settings.learnedQueryActions.contains(query)) continue;
-      if (!first) out << ", ";
+      if (!first) out += ", ";
       first = false;
-      out << "\"" << JsonEscape(query) << "\": " << stamp;
+      detail::AppendQuoted(out, query);
+      out += ": ";
+      detail::AppendInt(out, stamp);
     }
   }
-  out << "},\n";
-  out << "  \"usageStats\": {";
+  out += "},\n";
+  out += "  \"usageStats\": {";
   {
     bool first = true;
     for (const auto& [key, stat] : settings.usageStats) {
-      if (!first) out << ", ";
+      if (!first) out += ", ";
       first = false;
-      out << "\"" << JsonEscape(key) << "\": {\"launches\": " << stat.launches
-          << ", \"lastUsed\": " << stat.lastUsed << "}";
+      detail::AppendQuoted(out, key);
+      out += ": {\"launches\": ";
+      detail::AppendInt(out, stat.launches);
+      out += ", \"lastUsed\": ";
+      detail::AppendInt(out, stat.lastUsed);
+      out.push_back('}');
     }
   }
-  out << "},\n";
-  out << "  \"compactMode\": " << (settings.compactMode ? "true" : "false") << ",\n";
-  out << "  \"autoFitResultHeight\": "
-      << (settings.autoFitResultHeight ? "true" : "false") << ",\n";
-  out << "  \"animationLevel\": \"" << AnimationLevelKey(settings.animationLevel)
-      << "\",\n";
-  out << "  \"animationsEnabled\": "
-      << (settings.animationLevel != AnimationLevel::Off ? "true" : "false")
-      << ",\n";
-  out << "  \"syncAccentColor\": " << (settings.syncAccentColor ? "true" : "false") << ",\n";
-  out << "  \"customAccentColor\": \"" << JsonEscape(settings.customAccentColor) << "\",\n";
-  out << "  \"textSizePercent\": " << ClampTextSizePercent(settings.textSizePercent)
-      << ",\n";
-  out << "  \"startOnStartup\": " << (settings.startOnStartup ? "true" : "false") << ",\n";
-  out << "  \"updateChecksEnabled\": " << (settings.updateChecksEnabled ? "true" : "false") << ",\n";
-  out << "  \"lastUpdateAttempt\": " << settings.lastUpdateAttempt << ",\n";
-  out << "  \"lastUpdateCheck\": " << settings.lastUpdateCheck << ",\n";
-  out << "  \"dismissedUpdateVersion\": \"" << JsonEscape(settings.dismissedUpdateVersion) << "\",\n";
-  out << "  \"overlayWidth\": " << settings.overlayWidth << ",\n";
-  out << "  \"maxResults\": " << settings.maxResults << ",\n";
-  out << "  \"showOpenWindows\": " << (settings.showOpenWindows ? "true" : "false") << ",\n";
-  out << "  \"showStoreApps\": " << (settings.showStoreApps ? "true" : "false") << ",\n";
-  out << "  \"privacyConsentVersion\": " << settings.privacyConsentVersion << ",\n";
-  out << "  \"onboardingShown\": " << (settings.onboardingShown ? "true" : "false") << ",\n";
-  out << "  \"currencyRatesOnline\": " << (settings.currencyRatesOnline ? "true" : "false") << ",\n";
-  out << "  \"clipboardHistoryEnabled\": " << (settings.clipboardHistoryEnabled ? "true" : "false") << ",\n";
-  out << "  \"phoneLinkEnabled\": " << (settings.phoneLinkEnabled ? "true" : "false") << ",\n";
-  out << "  \"phoneClipboardSync\": " << (settings.phoneClipboardSync ? "true" : "false") << ",\n";
-  out << "  \"phoneNotificationToasts\": " << (settings.phoneNotificationToasts ? "true" : "false") << ",\n";
-  out << "  \"phoneLowBatteryPercent\": " << settings.phoneLowBatteryPercent << ",\n";
-  out << "  \"clipboardHistoryLimit\": " << settings.clipboardHistoryLimit << ",\n";
-  out << "  \"clipboardRetentionDays\": " << settings.clipboardRetentionDays
-      << ",\n";
-  out << "  \"clipboardExcludedApps\": ";
-  detail::WriteStringArray(out, settings.clipboardExcludedApps);
-  out << ",\n";
-  out << "  \"fileIndexEnabled\": " << (settings.fileIndexEnabled ? "true" : "false") << ",\n";
-  out << "  \"fileContentIndexEnabled\": "
-      << (settings.fileContentIndexEnabled ? "true" : "false") << ",\n";
-  out << "  \"fileIndexMaxEntries\": " << settings.fileIndexMaxEntries << ",\n";
-  out << "  \"fileIndexRoots\": ";
-  detail::WriteStringArray(out, settings.fileIndexRoots);
-  out << ",\n";
-  out << "  \"fileIndexExcludePatterns\": ";
-  detail::WriteStringArray(out, settings.fileIndexExcludePatterns);
-  out << ",\n";
-  out << "  \"diagnosticsEnabled\": " << (settings.diagnosticsEnabled ? "true" : "false") << ",\n";
-  out << "  \"searchEngines\": ";
-  detail::WriteStringObject(out, settings.searchEngines);
-  out << ",\n";
-  out << "  \"webSearchFallbackEnabled\": "
-      << (settings.webSearchFallbackEnabled ? "true" : "false") << ",\n";
-  out << "  \"webSearchFallbackEngine\": \""
-      << JsonEscape(settings.webSearchFallbackEngine) << "\",\n";
-  out << "  \"quicklinks\": [";
+  out += "},\n";
+  appendBool("compactMode", settings.compactMode);
+  appendBool("autoFitResultHeight", settings.autoFitResultHeight);
+  out += "  \"animationLevel\": \"";
+  out += AnimationLevelKey(settings.animationLevel);
+  out += "\",\n";
+  appendBool("animationsEnabled", settings.animationLevel != AnimationLevel::Off);
+  appendBool("syncAccentColor", settings.syncAccentColor);
+  appendStringField("customAccentColor", settings.customAccentColor);
+  appendIntField("textSizePercent", ClampTextSizePercent(settings.textSizePercent));
+  appendBool("startOnStartup", settings.startOnStartup);
+  appendBool("updateChecksEnabled", settings.updateChecksEnabled);
+  appendIntField("lastUpdateAttempt", settings.lastUpdateAttempt);
+  appendIntField("lastUpdateCheck", settings.lastUpdateCheck);
+  appendStringField("dismissedUpdateVersion", settings.dismissedUpdateVersion);
+  appendIntField("overlayWidth", settings.overlayWidth);
+  appendIntField("maxResults", settings.maxResults);
+  appendBool("showOpenWindows", settings.showOpenWindows);
+  appendBool("showStoreApps", settings.showStoreApps);
+  appendIntField("privacyConsentVersion", settings.privacyConsentVersion);
+  appendBool("onboardingShown", settings.onboardingShown);
+  appendBool("currencyRatesOnline", settings.currencyRatesOnline);
+  appendBool("clipboardHistoryEnabled", settings.clipboardHistoryEnabled);
+  appendBool("phoneLinkEnabled", settings.phoneLinkEnabled);
+  appendBool("phoneClipboardSync", settings.phoneClipboardSync);
+  appendBool("phoneNotificationToasts", settings.phoneNotificationToasts);
+  appendIntField("phoneLowBatteryPercent", settings.phoneLowBatteryPercent);
+  appendIntField("clipboardHistoryLimit", settings.clipboardHistoryLimit);
+  appendIntField("clipboardRetentionDays", settings.clipboardRetentionDays);
+  appendArrayField("clipboardExcludedApps", settings.clipboardExcludedApps);
+  appendBool("fileIndexEnabled", settings.fileIndexEnabled);
+  appendBool("fileContentIndexEnabled", settings.fileContentIndexEnabled);
+  appendIntField("fileIndexMaxEntries", settings.fileIndexMaxEntries);
+  appendArrayField("fileIndexRoots", settings.fileIndexRoots);
+  appendArrayField("fileIndexExcludePatterns", settings.fileIndexExcludePatterns);
+  appendBool("diagnosticsEnabled", settings.diagnosticsEnabled);
+  appendObjectField("searchEngines", settings.searchEngines);
+  appendBool("webSearchFallbackEnabled", settings.webSearchFallbackEnabled);
+  appendStringField("webSearchFallbackEngine", settings.webSearchFallbackEngine);
+  out += "  \"quicklinks\": [";
   {
     bool first = true;
     for (const auto& link : settings.quicklinks) {
-      if (!first) out << ", ";
+      if (!first) out += ", ";
       first = false;
-      out << "{\"keyword\": \"" << JsonEscape(link.keyword) << "\", \"name\": \""
-          << JsonEscape(link.name) << "\", \"target\": \"" << JsonEscape(link.target) << "\"}";
+      out += "{\"keyword\": ";
+      detail::AppendQuoted(out, link.keyword);
+      out += ", \"name\": ";
+      detail::AppendQuoted(out, link.name);
+      out += ", \"target\": ";
+      detail::AppendQuoted(out, link.target);
+      out.push_back('}');
     }
   }
-  out << "],\n";
+  out += "],\n";
   for (const auto& [key, items] :
        std::array<std::pair<const char*, const std::vector<Quicklink>*>, 2>{{
            {"scripts", &settings.scripts}, {"workspaces", &settings.workspaces}}}) {
-    out << "  \"" << key << "\": [";
+    out += "  \"";
+    out += key;
+    out += "\": [";
     bool first = true;
     for (const auto& item : *items) {
-      if (!first) out << ", ";
+      if (!first) out += ", ";
       first = false;
-      out << "{\"keyword\": \"" << JsonEscape(item.keyword) << "\", \"name\": \""
-          << JsonEscape(item.name) << "\", \"target\": \"" << JsonEscape(item.target) << "\"}";
+      out += "{\"keyword\": ";
+      detail::AppendQuoted(out, item.keyword);
+      out += ", \"name\": ";
+      detail::AppendQuoted(out, item.name);
+      out += ", \"target\": ";
+      detail::AppendQuoted(out, item.target);
+      out.push_back('}');
     }
-    out << "],\n";
+    out += "],\n";
   }
-  out << "  \"commandShortcuts\": ";
+  out += "  \"commandShortcuts\": ";
   detail::WriteStringObject(out, settings.commandShortcuts);
-  out << "\n";
-  out << "}\n";
-  return out.str();
+  out += "\n}\n";
+  return out;
 }
 
 }  // namespace feathercast::settings

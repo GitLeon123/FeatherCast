@@ -45,7 +45,7 @@ bool NormalizedPathEquals(std::wstring_view left, std::wstring_view right) noexc
 app::DisplayItem Display(app::AppEntry entry, bool contentMatch = false) {
   entry.fileContentMatch = contentMatch;
   app::DisplayItem item;
-  item.app = std::move(entry);
+  item.MutableApp() = std::move(entry);
   item.commandDetail = contentMatch ? L"Content match" : L"File or folder";
   return item;
 }
@@ -175,32 +175,61 @@ FileSearchService::FileSearchService(std::filesystem::path databasePath,
 
 FileSearchService::~FileSearchService() { Stop(); }
 
-void FileSearchService::Start() {
+void FileSearchService::Start(std::chrono::milliseconds idleTimeout) {
   std::lock_guard lock(mutex_);
   if (started_) return;
+  idleTimeout_ =
+      idleTimeout.count() > 0 ? idleTimeout : kIdleWorkerTimeout;
   stopping_ = false;
   started_ = true;
 }
 
+void FileSearchService::SpawnWorkerLocked(std::jthread& retired) {
+  retired = std::move(worker_);
+  auto gate = exitGate_;
+  {
+    std::lock_guard gateLock(gate->mutex);
+    ++gate->active;
+  }
+  workerActive_ = true;
+  try {
+    worker_ = std::jthread(
+        [this, gate](std::stop_token token) { WorkerLoop(token, gate); });
+  } catch (...) {
+    workerActive_ = false;
+    {
+      std::lock_guard gateLock(gate->mutex);
+      if (gate->active > 0) --gate->active;
+    }
+    gate->cv.notify_all();
+    throw;
+  }
+}
+
 void FileSearchService::Stop() {
   std::jthread toJoin;
+  std::shared_ptr<ExitGate> gate;
   {
     std::lock_guard lock(mutex_);
-    if (!started_ && !worker_.joinable()) {
-      CloseDatabase();
-      return;
+    gate = exitGate_;
+    if (started_ || worker_.joinable()) {
+      stopping_ = true;
+      started_ = false;
+      pending_.reset();
+      pendingFiles_.reset();
+      pendingStorageFiles_.reset();
+      ++corpusVersion_;
+      toJoin = std::move(worker_);
+      workerActive_ = false;
+      if (toJoin.joinable()) toJoin.request_stop();
     }
-    stopping_ = true;
-    started_ = false;
-    pending_.reset();
-    pendingFiles_.reset();
-    pendingStorageFiles_.reset();
-    toJoin = std::move(worker_);
-    workerActive_ = false;
-    if (toJoin.joinable()) toJoin.request_stop();
   }
   cv_.notify_all();
   if (toJoin.joinable()) toJoin.join();
+  if (gate) {
+    std::unique_lock gateLock(gate->mutex);
+    gate->cv.wait(gateLock, [&] { return gate->active == 0; });
+  }
   CloseDatabase();
   std::lock_guard lock(mutex_);
   stopping_ = false;
@@ -209,6 +238,7 @@ void FileSearchService::Stop() {
 void FileSearchService::UpdateFiles(std::vector<app::AppEntry> files) {
   auto corpus = BuildCorpus(std::move(files), 0);
   std::lock_guard lock(mutex_);
+  ++corpusVersion_;
   corpus_ = std::move(corpus);
 }
 
@@ -218,18 +248,25 @@ bool FileSearchService::UpdateFilesAsync(std::vector<app::AppEntry> files,
   {
     std::lock_guard lock(mutex_);
     if (!started_ || stopping_) return false;
-    // Hide-time clears pass an empty vector; short-circuit when already empty
-    // so hiding the launcher never spawns an idle worker thread.
-    if (files.empty() && !pendingFiles_ && !pendingStorageFiles_ &&
-        (!corpus_ || !corpus_->files || corpus_->files->empty())) {
+    // Hide-time clears pass an empty vector: clear synchronously under mutex_
+    // so hiding the launcher never spawns a 30-second worker thread just to
+    // publish an empty corpus.
+    if (files.empty()) {
+      pendingFiles_.reset();
+      pendingStorageFiles_.reset();
+      ++corpusVersion_;
+      if (!corpus_ || !corpus_->files || !corpus_->files->empty()) {
+        auto emptyCorpus = std::make_shared<Corpus>();
+        emptyCorpus->generation = generation;
+        corpus_ = std::move(emptyCorpus);
+      }
       return true;
     }
     pendingFiles_ = std::move(files);
     pendingFilesGeneration_ = generation;
+    ++corpusVersion_;
     if (!workerActive_) {
-      retired = std::move(worker_);
-      workerActive_ = true;
-      worker_ = std::jthread([this](std::stop_token token) { WorkerLoop(token); });
+      SpawnWorkerLocked(retired);
     }
   }
   if (retired.joinable()) retired.join();
@@ -245,10 +282,9 @@ bool FileSearchService::UpdateStorageFilesAsync(
     if (!started_ || stopping_) return false;
     pendingStorageFiles_ = std::move(entries);
     pendingStorageFilesGeneration_ = generation;
+    ++corpusVersion_;
     if (!workerActive_) {
-      retired = std::move(worker_);
-      workerActive_ = true;
-      worker_ = std::jthread([this](std::stop_token token) { WorkerLoop(token); });
+      SpawnWorkerLocked(retired);
     }
   }
   if (retired.joinable()) retired.join();
@@ -302,9 +338,7 @@ bool FileSearchService::Query(FileQuery query) {
     if (!started_ || stopping_) return false;
     pending_ = std::move(query);
     if (!workerActive_) {
-      retired = std::move(worker_);
-      workerActive_ = true;
-      worker_ = std::jthread([this](std::stop_token token) { WorkerLoop(token); });
+      SpawnWorkerLocked(retired);
     }
   }
   if (retired.joinable()) retired.join();
@@ -315,32 +349,53 @@ bool FileSearchService::Query(FileQuery query) {
 void FileSearchService::Invalidate(unsigned long long generation) {
   generation_.store(generation, std::memory_order_release);
   std::lock_guard lock(mutex_);
+  // Invalidate only cancels in-flight/pending search queries; never drop
+  // pending corpus/storage projections whose caller awaits projectionSink_.
   pending_.reset();
-  pendingFiles_.reset();
-  pendingStorageFiles_.reset();
 }
 
-void FileSearchService::WorkerLoop(std::stop_token token) {
+void FileSearchService::WorkerLoop(std::stop_token token,
+                                   std::shared_ptr<ExitGate> gate) {
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+  const auto releaseGate = [&gate]() {
+    {
+      std::lock_guard gateLock(gate->mutex);
+      if (gate->active > 0) --gate->active;
+    }
+    gate->cv.notify_all();
+  };
   for (;;) {
     FileQuery query;
     std::vector<app::AppEntry> files;
     std::vector<storage::FileIndexEntry> storageFiles;
     std::uint64_t filesGeneration = 0;
     std::uint64_t storageFilesGeneration = 0;
+    std::uint64_t buildVersion = 0;
     bool updateCorpus = false;
     bool projectStorageFiles = false;
     {
       std::unique_lock lock(mutex_);
-      const bool woke = cv_.wait_for(lock, kIdleWorkerTimeout, [&] {
+      const bool woke = cv_.wait_for(lock, idleTimeout_, [&] {
         return stopping_ || token.stop_requested() || pending_.has_value() ||
                pendingFiles_.has_value() || pendingStorageFiles_.has_value();
       });
-      if (stopping_ || token.stop_requested() ||
-          (!woke && !pending_.has_value() && !pendingFiles_.has_value() &&
-           !pendingStorageFiles_.has_value())) {
+      if (stopping_ || token.stop_requested()) {
         CloseDatabase();
         workerActive_ = false;
+        lock.unlock();
+        releaseGate();
+        return;
+      }
+      if (!woke && !pending_.has_value() && !pendingFiles_.has_value() &&
+          !pendingStorageFiles_.has_value()) {
+        CloseDatabase();
+        workerActive_ = false;
+        std::jthread self = std::move(worker_);
+        lock.unlock();
+        // Release the OS thread handle immediately on idle exit; Stop() waits
+        // on `gate` so `this` is never touched after unlocking `mutex_`.
+        if (self.joinable()) self.detach();
+        releaseGate();
         return;
       }
       // Corpus publication has priority over a stale query. The next loop
@@ -349,11 +404,13 @@ void FileSearchService::WorkerLoop(std::stop_token token) {
         storageFiles = std::move(*pendingStorageFiles_);
         pendingStorageFiles_.reset();
         storageFilesGeneration = pendingStorageFilesGeneration_;
+        buildVersion = corpusVersion_;
         projectStorageFiles = true;
       } else if (pendingFiles_) {
         files = std::move(*pendingFiles_);
         pendingFiles_.reset();
         filesGeneration = pendingFilesGeneration_;
+        buildVersion = corpusVersion_;
         updateCorpus = true;
       } else {
         query = std::move(*pending_);
@@ -376,11 +433,15 @@ void FileSearchService::WorkerLoop(std::stop_token token) {
       if (updateCorpus) {
         auto corpus = BuildCorpus(std::move(files), filesGeneration);
         auto projected = corpus->files;
+        bool published = false;
         {
           std::lock_guard lock(mutex_);
-          corpus_ = std::move(corpus);
+          if (buildVersion == corpusVersion_) {
+            corpus_ = std::move(corpus);
+            published = true;
+          }
         }
-        if (projectStorageFiles && projectionSink_) {
+        if (published && projectStorageFiles && projectionSink_) {
           projectionSink_(PreparedFileIndex{filesGeneration,
                                              std::move(projected)});
         }

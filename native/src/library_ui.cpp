@@ -14,6 +14,8 @@
 #include <algorithm>
 #include <cwchar>
 #include <functional>
+#include <initializer_list>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -260,6 +262,24 @@ void SetLiveSetting(HWND control, int setting) {
   }
 }
 
+void ClearAccessibleProps(std::initializer_list<HWND> controls) {
+  IAccPropServices* services = nullptr;
+  if (FAILED(CoCreateInstance(CLSID_AccPropServices, nullptr,
+                              CLSCTX_INPROC_SERVER,
+                              IID_PPV_ARGS(&services)))) {
+    return;
+  }
+  const MSAAPROPID properties[] = {PROPID_ACC_NAME, LiveSetting_Property_GUID};
+  for (HWND control : controls) {
+    if (control) {
+      services->ClearHwndProps(control, static_cast<DWORD>(OBJID_CLIENT),
+                               CHILDID_SELF, properties,
+                               static_cast<int>(std::size(properties)));
+    }
+  }
+  services->Release();
+}
+
 // The status text is the control's accessible name, so a change is a name
 // change plus a live-region change on the control's own window. (The old
 // VALUECHANGE on the parent with the control id as child id matched no
@@ -340,39 +360,35 @@ void CloseModalDialog(HWND dialog, HWND owner) {
 
 class EditorWindow {
  public:
-  EditorWindow(HWND owner, library::ItemKind kind,
-               const std::vector<snippets::Snippet>& snippets,
-               const std::vector<settings::Quicklink>& quicklinks,
-               const std::vector<library::AppAlias>& aliases,
-               const std::vector<library::CommandAlias>& commandAliases,
-               const std::vector<library::AppChoice>& availableApps,
-               const std::vector<library::WebSearch>& searches,
+  EditorWindow(HWND owner, library::ItemKind kind, const ManagerData& data,
                std::optional<std::size_t> editingIndex,
                std::wstring preferredAppId = {},
                theme::Theme theme = {}, bool highContrast = false)
       : owner_(owner),
         kind_(kind),
-        snippets_(snippets),
-        quicklinks_(quicklinks),
-        aliases_(aliases),
-        commandAliases_(commandAliases),
-        availableApps_(availableApps),
-        searches_(searches),
+        data_(data),
+        availableApps_(data.availableApps),
         editingIndex_(editingIndex),
         preferredAppId_(std::move(preferredAppId)),
         theme_(std::move(theme)),
         highContrast_(highContrast) {
     if (editingIndex_) {
       if (kind_ == library::ItemKind::Snippet) {
-        snippet_ = snippets_.at(*editingIndex_);
-      } else if (IsLaunchItem(kind_)) {
-        quicklink_ = quicklinks_.at(*editingIndex_);
+        snippet_ = data_.snippets.at(*editingIndex_);
+      } else if (kind_ == library::ItemKind::Quicklink) {
+        quicklink_ = data_.quicklinks.at(*editingIndex_);
+      } else if (kind_ == library::ItemKind::Script) {
+        quicklink_ = data_.scripts.at(*editingIndex_);
+      } else if (kind_ == library::ItemKind::Workspace) {
+        quicklink_ = data_.workspaces.at(*editingIndex_);
       } else if (kind_ == library::ItemKind::AppAlias) {
-        alias_ = aliases_.at(*editingIndex_);
-      } else if (IsCommandItem(kind_)) {
-        commandAlias_ = commandAliases_.at(*editingIndex_);
+        alias_ = data_.appAliases.at(*editingIndex_);
+      } else if (kind_ == library::ItemKind::CommandAlias) {
+        commandAlias_ = data_.commandAliases.at(*editingIndex_);
+      } else if (kind_ == library::ItemKind::CommandShortcut) {
+        commandAlias_ = data_.commandShortcuts.at(*editingIndex_);
       } else {
-        webSearch_ = searches_.at(*editingIndex_);
+        webSearch_ = data_.webSearches.at(*editingIndex_);
       }
     }
     for (const auto& descriptor : commands::Catalog()) {
@@ -380,11 +396,7 @@ class EditorWindow {
     }
   }
 
-  ~EditorWindow() {
-    if (font_) DeleteObject(font_);
-    if (backgroundBrush_) DeleteObject(backgroundBrush_);
-    if (surfaceBrush_) DeleteObject(surfaceBrush_);
-  }
+  ~EditorWindow() { ReleaseGdiResources(); }
 
   bool Run() {
     Register();
@@ -499,9 +511,30 @@ class EditorWindow {
     if (previous) DeleteObject(previous);
   }
 
+  void ReleaseGdiResources() {
+    if (font_) {
+      DeleteObject(font_);
+      font_ = nullptr;
+    }
+    if (backgroundBrush_) {
+      DeleteObject(backgroundBrush_);
+      backgroundBrush_ = nullptr;
+    }
+    if (surfaceBrush_) {
+      DeleteObject(surfaceBrush_);
+      surfaceBrush_ = nullptr;
+    }
+  }
+
   void RefreshBrushes() {
-    if (backgroundBrush_) DeleteObject(backgroundBrush_);
-    if (surfaceBrush_) DeleteObject(surfaceBrush_);
+    if (backgroundBrush_) {
+      DeleteObject(backgroundBrush_);
+      backgroundBrush_ = nullptr;
+    }
+    if (surfaceBrush_) {
+      DeleteObject(surfaceBrush_);
+      surfaceBrush_ = nullptr;
+    }
     const COLORREF background =
         highContrast_ ? GetSysColor(COLOR_WINDOW)
                       : ColorRefFromTheme(theme_.overlayBackground);
@@ -773,30 +806,48 @@ class EditorWindow {
       snippet_.keyword = snippets::Trim(ControlText(keyword_));
       snippet_.text = ControlText(value_);
       if (const auto error = library::ValidateSnippet(
-              snippet_, snippets_, editingIndex_)) {
+              snippet_, data_.snippets, editingIndex_)) {
         SetStatus(*error, true);
         SetFocus(name_);
+        return;
+      }
+      if (library::KeywordUsedByAutomation(snippet_.keyword, data_.scripts,
+                                           data_.workspaces)) {
+        SetStatus(L"That keyword is already used by a script or workspace.",
+                  true);
+        SetFocus(keyword_);
         return;
       }
     } else if (IsLaunchItem(kind_)) {
       quicklink_.name = snippets::Trim(ControlText(name_));
       quicklink_.keyword = snippets::Trim(ControlText(keyword_));
       quicklink_.target = snippets::Trim(ControlText(value_));
-      const auto validation = kind_ == library::ItemKind::Quicklink
-          ? library::ValidateQuicklink(quicklink_, quicklinks_, editingIndex_)
-          : automation::Validate(kind_ == library::ItemKind::Script ? automation::Kind::Script : automation::Kind::Workspace, quicklink_);
-      if (validation) {
-        SetStatus(*validation, true);
-        SetFocus(value_);
-        return;
-      }
-      for (std::size_t index = 0; index < quicklinks_.size(); ++index) {
-        if (editingIndex_ == index) continue;
-        if (library::NormalizeKeyword(quicklinks_[index].keyword) != library::NormalizeKeyword(quicklink_.keyword)) continue;
-        const auto error = std::optional<std::wstring>(L"That keyword is already used.");
-        SetStatus(*error, true);
-        SetFocus(name_);
-        return;
+      if (kind_ == library::ItemKind::Quicklink) {
+        if (const auto error = library::ValidateQuicklink(
+                quicklink_, data_.quicklinks, editingIndex_)) {
+          SetStatus(*error, true);
+          SetFocus(value_);
+          return;
+        }
+        if (library::KeywordUsedByAutomation(quicklink_.keyword, data_.scripts,
+                                             data_.workspaces)) {
+          SetStatus(L"That keyword is already used by a script or workspace.",
+                    true);
+          SetFocus(keyword_);
+          return;
+        }
+      } else {
+        const bool isScript = kind_ == library::ItemKind::Script;
+        const auto& existing = isScript ? data_.scripts : data_.workspaces;
+        const auto& other = isScript ? data_.workspaces : data_.scripts;
+        if (const auto error = library::ValidateAutomationItem(
+                quicklink_, isScript, existing, other, data_.quicklinks,
+                data_.appAliases, data_.commandAliases, data_.snippets,
+                editingIndex_)) {
+          SetStatus(*error, true);
+          SetFocus(keyword_);
+          return;
+        }
       }
     } else if (kind_ == library::ItemKind::AppAlias) {
       const int selected = static_cast<int>(SendMessageW(name_, CB_GETCURSEL, 0, 0));
@@ -809,9 +860,20 @@ class EditorWindow {
         }
       }
       alias_.alias = snippets::Trim(ControlText(keyword_));
+      std::map<std::wstring, std::wstring> commandAliasMap;
+      for (const auto& entry : data_.commandAliases) {
+        commandAliasMap[entry.stableId] = entry.alias;
+      }
       if (const auto error = library::ValidateAppAlias(
-              alias_, aliases_, editingIndex_)) {
+              alias_, data_.appAliases, editingIndex_, commandAliasMap)) {
         SetStatus(*error, true);
+        SetFocus(keyword_);
+        return;
+      }
+      if (library::KeywordUsedByAutomation(alias_.alias, data_.scripts,
+                                           data_.workspaces)) {
+        SetStatus(L"That alias is already used by a script or workspace.",
+                  true);
         SetFocus(keyword_);
         return;
       }
@@ -827,9 +889,25 @@ class EditorWindow {
         }
       }
       commandAlias_.alias = snippets::Trim(ControlText(keyword_));
-      const auto validation = kind_ == library::ItemKind::CommandShortcut
-          ? (commandAlias_.stableId.empty() ? std::optional<std::wstring>(L"Choose a command.") : automation::ValidateShortcut(commandAlias_.alias))
-          : library::ValidateCommandAlias(commandAlias_, commandAliases_, aliases_, snippets_, quicklinks_, editingIndex_);
+      std::optional<std::wstring> validation;
+      if (kind_ == library::ItemKind::CommandShortcut) {
+        if (!commands::Find(commandAlias_.stableId)) {
+          validation = L"Choose an available command.";
+        } else {
+          validation = library::ValidateCommandShortcut(
+              commandAlias_, data_.commandShortcuts, data_.reservedShortcuts,
+              editingIndex_);
+        }
+      } else {
+        auto launchItems = data_.quicklinks;
+        launchItems.insert(launchItems.end(), data_.scripts.begin(),
+                           data_.scripts.end());
+        launchItems.insert(launchItems.end(), data_.workspaces.begin(),
+                           data_.workspaces.end());
+        validation = library::ValidateCommandAlias(
+            commandAlias_, data_.commandAliases, data_.appAliases,
+            data_.snippets, launchItems, editingIndex_);
+      }
       if (const auto error = validation) {
         SetStatus(*error, true);
         SetFocus(keyword_);
@@ -839,7 +917,7 @@ class EditorWindow {
       webSearch_.keyword = library::NormalizeKeyword(ControlText(keyword_));
       webSearch_.urlTemplate = snippets::Trim(ControlText(value_));
       if (const auto error = library::ValidateWebSearch(
-              webSearch_, searches_, editingIndex_)) {
+              webSearch_, data_.webSearches, editingIndex_)) {
         SetStatus(*error, true);
         SetFocus(keyword_);
         return;
@@ -897,6 +975,13 @@ class EditorWindow {
       case WM_CLOSE:
         if (ConfirmDiscard()) Close();
         return 0;
+      case WM_DESTROY:
+        ClearAccessibleProps({name_, keyword_, value_, status_});
+        return 0;
+      case WM_NCDESTROY:
+        ReleaseGdiResources();
+        hwnd_ = nullptr;
+        break;
     }
     return DefWindowProcW(hwnd_, message, wParam, lParam);
   }
@@ -906,13 +991,9 @@ class EditorWindow {
   HFONT font_ = nullptr;
   EditorState initialState_;
   library::ItemKind kind_ = library::ItemKind::Snippet;
-  std::vector<snippets::Snippet> snippets_;
-  std::vector<settings::Quicklink> quicklinks_;
-  std::vector<library::AppAlias> aliases_;
-  std::vector<library::CommandAlias> commandAliases_;
+  ManagerData data_;
   std::vector<library::AppChoice> availableApps_;
   std::vector<library::CommandChoice> availableCommands_;
-  std::vector<library::WebSearch> searches_;
   std::optional<std::size_t> editingIndex_;
   snippets::Snippet snippet_;
   settings::Quicklink quicklink_;
@@ -950,12 +1031,7 @@ class ManagerWindow {
         theme_(std::move(theme)),
         highContrast_(highContrast) {}
 
-  ~ManagerWindow() {
-    if (font_) DeleteObject(font_);
-    if (backgroundBrush_) DeleteObject(backgroundBrush_);
-    if (surfaceBrush_) DeleteObject(surfaceBrush_);
-    if (selectedBrush_) DeleteObject(selectedBrush_);
-  }
+  ~ManagerWindow() { ReleaseGdiResources(); }
 
   void Run() {
     Register();
@@ -1055,10 +1131,38 @@ class ManagerWindow {
     if (previous) DeleteObject(previous);
   }
 
+  void ReleaseGdiResources() {
+    if (font_) {
+      DeleteObject(font_);
+      font_ = nullptr;
+    }
+    if (backgroundBrush_) {
+      DeleteObject(backgroundBrush_);
+      backgroundBrush_ = nullptr;
+    }
+    if (surfaceBrush_) {
+      DeleteObject(surfaceBrush_);
+      surfaceBrush_ = nullptr;
+    }
+    if (selectedBrush_) {
+      DeleteObject(selectedBrush_);
+      selectedBrush_ = nullptr;
+    }
+  }
+
   void RefreshBrushes() {
-    if (backgroundBrush_) DeleteObject(backgroundBrush_);
-    if (surfaceBrush_) DeleteObject(surfaceBrush_);
-    if (selectedBrush_) DeleteObject(selectedBrush_);
+    if (backgroundBrush_) {
+      DeleteObject(backgroundBrush_);
+      backgroundBrush_ = nullptr;
+    }
+    if (surfaceBrush_) {
+      DeleteObject(surfaceBrush_);
+      surfaceBrush_ = nullptr;
+    }
+    if (selectedBrush_) {
+      DeleteObject(selectedBrush_);
+      selectedBrush_ = nullptr;
+    }
     const COLORREF background =
         highContrast_ ? GetSysColor(COLOR_WINDOW)
                       : ColorRefFromTheme(theme_.overlayBackground);
@@ -1586,6 +1690,11 @@ class ManagerWindow {
     if (outcome) {
       savePending_ = false;
       KillTimer(hwnd_, kTimerSaveStatus);
+      if (!outcome->succeeded) {
+        ClearUndo();
+        if (callbacks_.reload) data_ = callbacks_.reload();
+        Refresh();
+      }
       SetStatus(outcome->succeeded
                     ? L"Changes saved."
                     : (outcome->message.empty() ? L"Could not save changes."
@@ -1616,11 +1725,8 @@ class ManagerWindow {
 
   void AddItem() {
     if (!Writable()) return;
-    EditorWindow editor(hwnd_, kind_, data_.snippets, LaunchItems(),
-                        data_.appAliases, CommandItems(),
-                        data_.availableApps,
-                        data_.webSearches, std::nullopt, initialAppId_, theme_,
-                        highContrast_);
+    EditorWindow editor(hwnd_, kind_, data_, std::nullopt, initialAppId_,
+                        theme_, highContrast_);
     if (!editor.Run()) return;
     bool saved = false;
     std::size_t added = 0;
@@ -1661,39 +1767,38 @@ class ManagerWindow {
   void EditItem() {
     const auto selected = SelectedIndex();
     if (!selected || !Writable()) return;
-    EditorWindow editor(hwnd_, kind_, data_.snippets, LaunchItems(),
-                        data_.appAliases, CommandItems(),
-                        data_.availableApps,
-                        data_.webSearches, selected, {}, theme_, highContrast_);
+    EditorWindow editor(hwnd_, kind_, data_, selected, {}, theme_,
+                        highContrast_);
     if (!editor.Run()) return;
+    bool saved = false;
     if (kind_ == library::ItemKind::Snippet) {
       auto candidate = data_.snippets;
       candidate[*selected] = editor.Snippet();
-      Commit(data_.snippets, std::move(candidate), callbacks_.saveSnippets);
+      saved = Commit(data_.snippets, std::move(candidate), callbacks_.saveSnippets);
     } else if (IsLaunchItem(kind_)) {
       auto candidate = LaunchItems();
       candidate[*selected] = editor.Quicklink();
-      Commit(LaunchItems(), std::move(candidate),
-             SaveLaunchItems());
+      saved = Commit(LaunchItems(), std::move(candidate),
+                     SaveLaunchItems());
     } else if (kind_ == library::ItemKind::AppAlias) {
       auto candidate = data_.appAliases;
       candidate[*selected] = editor.Alias();
-      Commit(data_.appAliases, std::move(candidate),
-             callbacks_.saveAppAliases);
+      saved = Commit(data_.appAliases, std::move(candidate),
+                     callbacks_.saveAppAliases);
     } else if (IsCommandItem(kind_)) {
       auto candidate = CommandItems();
       candidate[*selected] = editor.CommandAlias();
-      Commit(CommandItems(), std::move(candidate),
-             SaveCommandItems());
+      saved = Commit(CommandItems(), std::move(candidate),
+                     SaveCommandItems());
     } else {
       auto candidate = data_.webSearches;
       candidate[*selected] = editor.WebSearch();
-      Commit(data_.webSearches, std::move(candidate),
-             callbacks_.saveWebSearches);
+      saved = Commit(data_.webSearches, std::move(candidate),
+                     callbacks_.saveWebSearches);
     }
     // The list is sorted, so the edited row can move; keep the selection on
     // the edited item itself.
-    Refresh(*selected);
+    Refresh(saved ? selected : std::nullopt);
   }
 
   // Deletes right away and offers Undo (button or Ctrl+Z) instead of asking
@@ -1915,6 +2020,15 @@ class ManagerWindow {
       case WM_CLOSE:
         Close();
         return 0;
+      case WM_DESTROY:
+        KillTimer(hwnd_, kTimerSaveStatus);
+        savePending_ = false;
+        ClearAccessibleProps({list_, status_, undo_});
+        return 0;
+      case WM_NCDESTROY:
+        ReleaseGdiResources();
+        hwnd_ = nullptr;
+        break;
     }
     return DefWindowProcW(hwnd_, message, wParam, lParam);
   }

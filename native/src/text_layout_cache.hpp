@@ -147,6 +147,8 @@ class TextLayoutCache {
     entries_.clear();
     ellipsisSigns_.clear();
     ellipsisFactory_ = nullptr;
+    tabularTypography_.Reset();
+    tabularFactory_ = nullptr;
     characters_ = 0;
   }
 

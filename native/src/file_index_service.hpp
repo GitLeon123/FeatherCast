@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -25,6 +26,10 @@ struct IndexRequest {
   std::size_t limit = 5000;
   bool contentEnabled = false;
   std::vector<std::wstring> exclusionPatterns;
+  // Cap total newly extracted UTF-16 content held in RAM during a single scan
+  // (~16 MB at 8M wchars); larger corpora finish across short follow-up
+  // batches while previously extracted entries carry forward with 0 RAM.
+  std::size_t maxInMemoryContentChars = 8u * 1024u * 1024u;
 };
 
 struct IndexStatus {
@@ -75,12 +80,15 @@ class FileIndexService {
   using ResultSink = std::function<void(IndexStatus)>;
   using ErrorSink = std::function<void(std::exception_ptr)>;
 
-  explicit FileIndexService(ResultSink sink = {}, ErrorSink errors = {});
+  explicit FileIndexService(ResultSink sink = {}, ErrorSink errors = {},
+                            std::filesystem::path databasePath = {});
   ~FileIndexService();
   FileIndexService(const FileIndexService&) = delete;
   FileIndexService& operator=(const FileIndexService&) = delete;
 
-  void Start();
+  void SetDatabasePath(std::filesystem::path databasePath);
+  void Start(
+      std::chrono::milliseconds idleTimeout = std::chrono::seconds(20));
   void Stop();
   void Pause();
   // Indexing remains cancellable while the launcher is interactive. The
@@ -93,6 +101,11 @@ class FileIndexService {
 
  private:
   struct WatcherGroup;
+  struct ExitGate {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::size_t active = 0;
+  };
   // What the last delivered scan learned about one file's content. The next
   // scan reuses it while the file keeps its size and write time, instead of
   // reading and decoding the file again.
@@ -104,11 +117,14 @@ class FileIndexService {
   };
   using ContentRecords = std::unordered_map<std::wstring, ContentRecord>;
 
+  static ContentRecords LoadContentRecordsFromDatabase(
+      const std::filesystem::path& databasePath);
   void EnsureWorker();
-  void WorkerLoop(std::stop_token token);
+  void WorkerLoop(std::stop_token token, std::shared_ptr<ExitGate> gate);
   IndexStatus Scan(const IndexRequest& request, std::stop_token token,
                    const ContentRecords& previous,
-                   ContentRecords& current) const;
+                   ContentRecords& current,
+                   bool& moreContentPending) const;
   void RestartWatchers(const IndexRequest& request);
   void StopWatchers();
   void ScheduleWatchRefresh(bool restartWatchers = false);
@@ -123,7 +139,10 @@ class FileIndexService {
 
   ResultSink sink_;
   ErrorSink errors_;
+  std::filesystem::path databasePath_;
   std::jthread worker_;
+  std::shared_ptr<ExitGate> exitGate_ = std::make_shared<ExitGate>();
+  std::chrono::milliseconds idleTimeout_{std::chrono::seconds(20)};
   mutable std::mutex mutex_;
   std::condition_variable cv_;
   std::optional<IndexRequest> request_;
@@ -154,6 +173,7 @@ class FileIndexService {
   // moment does not store its results.
   ContentRecords contentRecords_;
   std::uint64_t contentEpoch_ = 0;
+  bool contentRecordsDroppedForIdle_ = false;
 };
 
 }  // namespace feathercast::files

@@ -457,7 +457,70 @@ int wmain(int argc, wchar_t** argv) {
     assert(activation && activation->handled);
     assert(activation->action == feathercast::extensions::HostActionType::CopyText);
     assert(activation->value == L"activated");
+
+    // Large (>4 KiB and >64 KiB) activation payloads must stream cleanly over
+    // overlapped named pipes without deadlocking WriteFile.
+    feathercast::extensions::QueryResultItem largePayloadItem = demo[0];
+    largePayloadItem.payloadJson =
+        "{\"blob\":\"" + std::string(128 * 1024, 'p') + "\"}";
+    const auto largeActivation =
+        manager.Activate(largePayloadItem, std::chrono::seconds(5));
+    assert(largeActivation && largeActivation->handled);
+    assert(largeActivation->action == feathercast::extensions::HostActionType::CopyText);
+    assert(largeActivation->value == L"activated");
+
+    // Multi-chunk (>64 KiB) responses exercise overlapped ReadLine with
+    // incremental newline scanning.
+    manager.RequestQuery(L"large", 4);
+    assert(WaitForPluginResult(manager, L"large", L"Large", std::chrono::seconds(10)));
+    const auto largeResults = manager.CachedResultsFor(L"large");
+    assert(largeResults.size() == 1 && largeResults[0].subtitle.size() == 64 * 1024);
+
+    // PluginCount(), RunningHostCount(), and ReapIdle() stop idle hosts and
+    // clear the query cache without disabling plugins.
+    assert(manager.PluginCount() == 1);
+    assert(manager.RunningHostCount() == 1);
+    manager.ReapIdle();
+    assert(manager.PluginCount() == 1);
+    assert(manager.RunningHostCount() == 0);
+    assert(manager.CachedResultsFor(L"large").empty());
+    manager.RequestQuery(L"demo", 5);
+    assert(WaitForPluginResult(manager, L"demo", L"Demo Result", std::chrono::seconds(10)));
+    assert(manager.RunningHostCount() == 1);
+
+    // Canceling a debounced interactive query before the quiet window elapses
+    // must not spawn a host or cache results.
+    manager.ReapIdle();
+    assert(manager.RunningHostCount() == 0);
+    manager.SetInteractive(true);
+    manager.RequestQuery(L"canceled-while-typing", 6);
+    manager.SetInteractive(false);
+    manager.CancelQuery();
+    std::this_thread::sleep_for(std::chrono::milliseconds(180));
+    assert(manager.RunningHostCount() == 0);
+    assert(manager.CachedResultsFor(L"canceled-while-typing").empty());
+
+    // Reload() cancels in-flight slow queries promptly without deadlocking or
+    // poisoning the query cache.
+    manager.RequestQuery(L"slow-reload-race", 7);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    const auto reloadStart = std::chrono::steady_clock::now();
+    manager.Reload();
+    assert(std::chrono::steady_clock::now() - reloadStart < std::chrono::seconds(2));
+    assert(manager.PluginCount() == 1);
+    manager.RequestQuery(L"demo", 8);
+    assert(WaitForPluginResult(manager, L"demo", L"Demo Result", std::chrono::seconds(10)));
+
+    // Shutdown() during an in-flight slow >64 KiB request cancels overlapped
+    // pipe I/O immediately instead of hanging.
+    const std::wstring hugeSlowQuery = L"slow-" + std::wstring(80 * 1024, L'q');
+    manager.RequestQuery(hugeSlowQuery, 9);
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    const auto shutdownStart = std::chrono::steady_clock::now();
     manager.Shutdown();
+    assert(std::chrono::steady_clock::now() - shutdownStart < std::chrono::seconds(2));
+    assert(manager.PluginCount() == 0);
+    assert(manager.RunningHostCount() == 0);
     std::filesystem::remove_all(tempRoot, ec);
   }
 

@@ -147,36 +147,58 @@ void CheckRoot(std::size_t count, bool aliases, bool exact, bool preferred,
     const auto id = std::to_wstring((i / 7) / 4);
     std::wstring bucket;
     switch (i % 7) {
-      case 0: case 1:
-        display.app.source = noApps ? L"file" : L"start-menu";
-        display.app.isGame = i % 7 == 1;
+      case 0: case 1: {
+        auto& app = display.MutableApp();
+        app.id = L"fixture:" + std::to_wstring(i % 7) + L":" + id;
+        app.name = name;
+        app.path = L"C:\\Fixture\\" + std::to_wstring(i);
+        app.source = noApps ? L"file" : L"start-menu";
+        app.isGame = i % 7 == 1;
         bucket = noApps ? L"Files & Folders" : i % 7 == 1 ? L"Games" : L"Apps";
         break;
-      case 2: display.app.source = L"file"; bucket = L"Files & Folders"; break;
-      case 3:
-        display.isWindow = true;
-        display.window.hwnd = reinterpret_cast<HWND>(i / 28 + 1);
-        display.window.name = name;
+      }
+      case 2: {
+        auto& app = display.MutableApp();
+        app.id = L"fixture:" + std::to_wstring(i % 7) + L":" + id;
+        app.name = name;
+        app.path = L"C:\\Fixture\\" + std::to_wstring(i);
+        app.source = L"file";
+        bucket = L"Files & Folders";
+        break;
+      }
+      case 3: {
+        auto& win = display.MutableWindow();
+        win.hwnd = reinterpret_cast<HWND>(i / 28 + 1);
+        win.name = name;
         bucket = L"Open windows";
         break;
-      case 4:
-        display.isSnippet = true;
-        display.snippet.keyword = id;
-        display.snippet.name = name;
+      }
+      case 4: {
+        auto& snip = display.MutableSnippetPayload();
+        snip.snippet.keyword = id;
+        snip.snippet.name = name;
         bucket = L"Snippets";
         break;
-      case 5:
-        display.app.source = L"windows-settings";
+      }
+      case 5: {
+        auto& app = display.MutableApp();
+        app.id = L"fixture:" + std::to_wstring(i % 7) + L":" + id;
+        app.name = name;
+        app.path = L"C:\\Fixture\\" + std::to_wstring(i);
+        app.source = L"windows-settings";
         bucket = L"Windows Settings";
         break;
-      default:
-        display.app.source = L"system-folder";
+      }
+      default: {
+        auto& app = display.MutableApp();
+        app.id = L"fixture:" + std::to_wstring(i % 7) + L":" + id;
+        app.name = name;
+        app.path = L"C:\\Fixture\\" + std::to_wstring(i);
+        app.source = L"system-folder";
         bucket = L"System Folders";
         break;
+      }
     }
-    display.app.id = L"fixture:" + std::to_wstring(i % 7) + L":" + id;
-    display.app.name = name;
-    display.app.path = L"C:\\Fixture\\" + std::to_wstring(i);
     core::SearchItem item;
     item.id = display.Key();
     item.name = name;
@@ -213,9 +235,9 @@ void CheckRoot(std::size_t count, bool aliases, bool exact, bool preferred,
     if (section.items.empty()) return;
     if (!expanded && section.items.size() > 5) {
       app::DisplayItem expander;
-      expander.isSectionExpander = true;
-      expander.sectionTitle = title;
-      expander.hiddenResultCount = section.items.size() - 5;
+      auto& exp = expander.MutableSectionExpander();
+      exp.sectionTitle = title;
+      exp.hiddenResultCount = section.items.size() - 5;
       section.items.resize(5);
       section.items.push_back(std::move(expander));
     }
@@ -259,8 +281,8 @@ void CheckRoot(std::size_t count, bool aliases, bool exact, bool preferred,
     for (std::size_t i = 0; i < a.items.size(); ++i) {
       assert(a.items[i].Key() == b.items[i].Key());
       assert(a.items[i].Name() == b.items[i].Name());
-      assert(a.items[i].app.path == b.items[i].app.path);
-      assert(a.items[i].hiddenResultCount == b.items[i].hiddenResultCount);
+      assert(a.items[i].App().path == b.items[i].App().path);
+      assert(a.items[i].HiddenResultCount() == b.items[i].HiddenResultCount());
       assert(actual.flatItems[flat++].Key() == a.items[i].Key());
     }
   }
@@ -356,5 +378,6 @@ int main() {
             << "emoji_warm_prepared_p95_ms=" << cached << '\n';
   emoji::FreeEmojiMemory();
   symbols::FreeSymbolsMemory();
+  search_pipeline::ClearIdleCaches();
   return 0;
 }

@@ -19,6 +19,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
@@ -129,7 +130,7 @@ class MainActivity : ComponentActivity() {
                     ConnectScreen(
                         busy = pairing,
                         error = pairError ?: state.detail.ifEmpty { null },
-                        cameraBlocked = isBlocked(Manifest.permission.CAMERA, tick),
+                        cameraBlocked = remember(tick) { isBlocked(Manifest.permission.CAMERA, tick) },
                         onScan = ::startScan,
                         onPasteLink = ::confirmPairing,
                         onOpenSettings = ::openAppSettings,
@@ -137,8 +138,8 @@ class MainActivity : ComponentActivity() {
                 } else {
                     HomeScreen(
                         state = state,
-                        permissions = currentPermissions(tick),
-                        switches = currentSwitches(tick),
+                        permissions = remember(tick) { currentPermissions(tick) },
+                        switches = remember(tick) { currentSwitches(tick) },
                         actions = homeActions,
                         screen = screenState,
                         chooseSharing = tick >= 0 && !store.sharingChosen,
@@ -180,7 +181,6 @@ class MainActivity : ComponentActivity() {
             link.requestPcClipboard()
             // Permissions may have changed in the system settings.
             link.refreshStatus()
-            link.sharePhotosNow()
         }
     }
 
@@ -352,7 +352,12 @@ class MainActivity : ComponentActivity() {
         val manager = getSystemService(MediaProjectionManager::class.java)
         val capture = if (Build.VERSION.SDK_INT >= 34) manager.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
             else manager.createScreenCaptureIntent()
-        screenConsent.launch(capture)
+        try {
+            screenConsent.launch(capture)
+        } catch (_: RuntimeException) {
+            approvingScreenId = ""
+            ScreenBridge.stop(this, getString(R.string.screen_start_failed), request.sessionId)
+        }
     }
 
     private fun sendFiles(uris: List<Uri>) {

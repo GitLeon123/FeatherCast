@@ -6,6 +6,7 @@ import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import java.io.BufferedOutputStream
 import java.io.Closeable
 import java.io.DataInputStream
 import java.io.IOException
@@ -140,8 +141,17 @@ private fun openSocket(host: String, port: Int, timeoutMs: Int): Socket {
 /** Writes `[u32 BE length][body]` without copying the body into a second buffer. */
 private fun writeFrame(out: OutputStream, body: ByteArray) {
     require(body.size <= MAX_FRAME_BYTES) { "Frame too large" }
-    out.write(u32(body.size))
-    out.write(body)
+    val header = u32(body.size)
+    if (body.size > 60 * 1024) {
+        // Seed the buffer with header + first slice so BufferedOutputStream never flushes a 4-byte packet.
+        val head = 60 * 1024
+        out.write(header)
+        out.write(body, 0, head)
+        out.write(body, head, body.size - head)
+    } else {
+        out.write(header)
+        out.write(body)
+    }
     out.flush()
 }
 
@@ -208,8 +218,8 @@ object Pairing {
 /** An authenticated, encrypted connection to FeatherCast on the PC. */
 class LinkSession private constructor(
     private val socket: Socket,
-    private val sendKey: ByteArray,
-    private val recvKey: ByteArray,
+    sendKey: ByteArray,
+    recvKey: ByteArray,
     val pcName: String,
     val host: String,
     val fileStreamSupported: Boolean = false,
@@ -218,15 +228,21 @@ class LinkSession private constructor(
 ) : Closeable {
     private val input: InputStream = socket.getInputStream()
     private val dataInput = DataInputStream(input)
-    private val output: OutputStream = socket.getOutputStream()
+    private val output: OutputStream = BufferedOutputStream(socket.getOutputStream(), 64 * 1024)
+    private val sendCipher = AesGcmCipher(sendKey)
+    private val recvCipher = AesGcmCipher(recvKey)
     private var sendCounter = 0L
     private var recvCounter = 0L
     private val sendLock = Any()
+    @Volatile private var lastReceiveNanos: Long = System.nanoTime()
+
+    /** Milliseconds elapsed since the last frame was received on this session. */
+    fun idleSinceReceiveMillis(): Long = ((System.nanoTime() - lastReceiveNanos) / 1_000_000L).coerceAtLeast(0L)
 
     fun send(json: String, binary: ByteArray = ByteArray(0), binarySize: Int = binary.size) {
         synchronized(sendLock) {
             val payload = packPayload(json, binary, binarySize)
-            val sealed = Crypto.aesGcmEncrypt(sendKey, counterNonce(sendCounter++), payload)
+            val sealed = sendCipher.encrypt(counterNonce(sendCounter++), payload)
             writeFrame(output, sealed)
         }
     }
@@ -234,8 +250,9 @@ class LinkSession private constructor(
     /** Blocks until the next message arrives; throws on disconnect or tampering. */
     fun receive(maxBytes: Int = MAX_FRAME_BYTES): Payload {
         val frame = readFrame(dataInput, maxBytes)
-        val plain = Crypto.aesGcmDecrypt(recvKey, counterNonce(recvCounter++), frame)
+        val plain = recvCipher.decrypt(counterNonce(recvCounter++), frame)
             ?: throw IOException("Could not decrypt a message from the PC.")
+        lastReceiveNanos = System.nanoTime()
         return unpackPayload(plain) ?: throw IOException("Malformed message from the PC.")
     }
 

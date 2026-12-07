@@ -9,6 +9,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "core.hpp"
@@ -264,8 +265,17 @@ inline bool IsSystemEssentialName(const std::wstring& name) {
                             std::wstring_view(key));
 }
 
-inline std::wstring CanonicalPathKey(const std::wstring& rawPath) {
+using CanonicalPathCache = std::unordered_map<std::wstring, std::wstring>;
+
+inline std::wstring CanonicalPathKey(const std::wstring& rawPath,
+                                     CanonicalPathCache* cache = nullptr) {
   if (rawPath.empty()) return {};
+  if (cache) {
+    auto [found, inserted] = cache->try_emplace(rawPath);
+    if (!inserted) return found->second;
+    found->second = CanonicalPathKey(rawPath, nullptr);
+    return found->second;
+  }
   std::wstring expandedPath;
   const std::wstring* pathRef = &rawPath;
   if (rawPath.find(L'%') != std::wstring::npos) {
@@ -308,13 +318,15 @@ inline bool IsFileSystemPath(const std::wstring& value) {
 }
 
 // Whether `other` starts an executable inside the install folder of `game`.
-inline bool StartsInsideInstall(const app::AppEntry& game, const app::AppEntry& other) {
+inline bool StartsInsideInstall(const app::AppEntry& game,
+                                const app::AppEntry& other,
+                                CanonicalPathCache* cache = nullptr) {
   if (!game.isGame || game.path.empty() || other.isGame ||
       !IsFileSystemPath(other.targetPath)) {
     return false;
   }
-  const std::wstring install = CanonicalPathKey(game.path);
-  const std::wstring target = CanonicalPathKey(other.targetPath);
+  const std::wstring install = CanonicalPathKey(game.path, cache);
+  const std::wstring target = CanonicalPathKey(other.targetPath, cache);
   if (install.empty() || target.size() <= install.size() ||
       !target.starts_with(install)) {
     return false;
@@ -346,19 +358,23 @@ inline bool IsPathLikeKey(std::wstring_view value) {
          (value.size() >= 2 && (value[1] == L':' || value[0] == L'\\' || value[0] == L'/'));
 }
 
-inline bool SameCanonicalKey(const std::wstring& left, const std::wstring& right) {
+inline bool SameCanonicalKey(const std::wstring& left,
+                             const std::wstring& right,
+                             CanonicalPathCache* cache = nullptr) {
   if (left == right) return true;
   if (!IsPathLikeKey(left) && !IsPathLikeKey(right)) {
     return EqualsInsensitiveSimple(left, right);
   }
-  return CanonicalPathKey(left) == CanonicalPathKey(right);
+  return CanonicalPathKey(left, cache) == CanonicalPathKey(right, cache);
 }
 
-inline bool ShouldMergeApps(const app::AppEntry& existing, const app::AppEntry& incoming) {
+inline bool ShouldMergeApps(const app::AppEntry& existing,
+                            const app::AppEntry& incoming,
+                            CanonicalPathCache* cache = nullptr) {
   if (existing.id.empty() || incoming.id.empty()) return false;
 
   // 1. Direct ID match
-  if (SameCanonicalKey(existing.id, incoming.id)) return true;
+  if (SameCanonicalKey(existing.id, incoming.id, cache)) return true;
 
   // 2. AUMID match
   if (!existing.appUserModelId.empty() && !incoming.appUserModelId.empty()) {
@@ -368,13 +384,17 @@ inline bool ShouldMergeApps(const app::AppEntry& existing, const app::AppEntry& 
   // 3. Launch target match. Launchers start many games through one
   // executable (steam.exe, Battle.net.exe), so the arguments must match too.
   if (!existing.launchTarget.empty() && !incoming.launchTarget.empty() &&
-      existing.args == incoming.args) {
-    if (SameCanonicalKey(existing.launchTarget, incoming.launchTarget)) return true;
+      existing.args == incoming.args &&
+      !(existing.launchTarget == existing.id &&
+        incoming.launchTarget == incoming.id)) {
+    if (SameCanonicalKey(existing.launchTarget, incoming.launchTarget, cache)) {
+      return true;
+    }
   }
 
   // 4. Game install path match
   if (incoming.isGame && !incoming.path.empty() && existing.isGame && !existing.path.empty()) {
-    if (SameCanonicalKey(existing.path, incoming.path)) return true;
+    if (SameCanonicalKey(existing.path, incoming.path, cache)) return true;
   }
 
   // Cache target-path checks across steps 5 and 6 to avoid repeated
@@ -392,7 +412,7 @@ inline bool ShouldMergeApps(const app::AppEntry& existing, const app::AppEntry& 
   };
   const auto getSameTarget = [&] {
     if (!computedTargetMatch) {
-      sameTarget = SameCanonicalKey(existing.targetPath, incoming.targetPath);
+      sameTarget = SameCanonicalKey(existing.targetPath, incoming.targetPath, cache);
       computedTargetMatch = true;
     }
     return sameTarget;
@@ -421,8 +441,8 @@ inline bool ShouldMergeApps(const app::AppEntry& existing, const app::AppEntry& 
   if (getSameName()) {
     // A provider knows the install folder while a shortcut knows the
     // executable, which may be a launcher inside that folder.
-    if (StartsInsideInstall(existing, incoming) ||
-        StartsInsideInstall(incoming, existing)) {
+    if (StartsInsideInstall(existing, incoming, cache) ||
+        StartsInsideInstall(incoming, existing, cache)) {
       return true;
     }
     // Two games installed in different folders are separate copies; equal

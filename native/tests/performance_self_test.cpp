@@ -208,22 +208,23 @@ int main(int argc, char** argv) {
   auto snapshot = std::make_shared<feathercast::app::SearchSnapshot>();
   snapshot->pool.reserve(5000);
   snapshot->searchItems.reserve(5000);
+  snapshot->appItems.reserve(5000);
   for (std::size_t index = 0; index < 5000; ++index) {
     feathercast::app::DisplayItem display;
-    display.app.id = L"app:stress:" + std::to_wstring(index);
-    display.app.name = L"Stress Search Entry " + std::to_wstring(index);
-    display.app.source = L"stress";
-    snapshot->pool.push_back(display);
+    auto& app = display.MutableApp();
+    app.id = L"app:stress:" + std::to_wstring(index);
+    app.name = L"Stress Search Entry " + std::to_wstring(index);
+    app.source = L"stress";
 
     feathercast::core::SearchItem searchItem;
-    searchItem.id = display.app.id;
-    searchItem.name = display.app.name;
+    searchItem.id = app.id;
+    searchItem.name = app.name;
     searchItem.kind = L"app";
     searchItem.source = L"stress";
+    snapshot->appItems.push_back(snapshot->AddToPool(std::move(display)));
     snapshot->searchItems.push_back(
         feathercast::core::PrepareSearchItem(searchItem));
   }
-  snapshot->appItems = snapshot->pool;
 
   feathercast::search::SearchCoordinator search(
       [&](feathercast::app::ResultsCollection) {

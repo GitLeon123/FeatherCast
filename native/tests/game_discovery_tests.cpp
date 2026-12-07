@@ -242,8 +242,8 @@ int main() {
 
   auto snapshot = std::make_shared<feathercast::app::SearchSnapshot>();
   feathercast::app::DisplayItem gameItem;
-  gameItem.app = *steam;
-  snapshot->pool.push_back(gameItem);
+  gameItem.MutableApp() = *steam;
+  const auto gameIndex = snapshot->AddToPool(gameItem);
   feathercast::core::SearchItem searchItem;
   searchItem.id = steam->id;
   searchItem.name = steam->name;
@@ -251,7 +251,7 @@ int main() {
   searchItem.source = L"game";
   snapshot->searchItems.push_back(
       feathercast::core::PrepareSearchItem(searchItem));
-  snapshot->gameItems.push_back(gameItem);
+  snapshot->gameItems.push_back(gameIndex);
   snapshot->gameSearchItems.push_back(searchItem);
 
   feathercast::app::QueryRequest request;
@@ -267,7 +267,7 @@ int main() {
   request.query = L"steam";
   request.empty = false;
   results = feathercast::search_pipeline::ComputeResults(request);
-  assert(results.flatItems.size() == 1 && results.flatItems[0].app.isGame);
+  assert(results.flatItems.size() == 1 && results.flatItems[0].App().isGame);
 
   const auto suggestions = feathercast::search_scope::Suggestions(L"@ga");
   assert(suggestions.size() == 1 &&
@@ -277,7 +277,7 @@ int main() {
       FindProvider(games, L"Steam", L"Second Steam Fixture");
   assert(secondSteam);
   feathercast::app::DisplayItem secondGameItem;
-  secondGameItem.app = *secondSteam;
+  secondGameItem.MutableApp() = *secondSteam;
   snapshot->pool.push_back(secondGameItem);
   feathercast::core::SearchItem secondGameSearch;
   secondGameSearch.id = secondSteam->id;
@@ -289,15 +289,16 @@ int main() {
 
   for (int index = 1; index <= 2; ++index) {
     feathercast::app::DisplayItem appItem;
-    appItem.app.id = L"app:" + std::to_wstring(index);
-    appItem.app.name = L"Steam Utility " + std::to_wstring(index);
-    appItem.app.source = L"shortcut";
-    snapshot->pool.push_back(appItem);
+    auto& app = appItem.MutableApp();
+    app.id = L"app:" + std::to_wstring(index);
+    app.name = L"Steam Utility " + std::to_wstring(index);
+    app.source = L"shortcut";
     feathercast::core::SearchItem appSearch;
-    appSearch.id = appItem.app.id;
-    appSearch.name = appItem.app.name;
+    appSearch.id = app.id;
+    appSearch.name = app.name;
     appSearch.kind = L"app";
     appSearch.source = L"shortcut";
+    snapshot->pool.push_back(std::move(appItem));
     snapshot->searchItems.push_back(
         feathercast::core::PrepareSearchItem(appSearch));
   }
@@ -321,6 +322,89 @@ int main() {
   request.empty = true;
   results = feathercast::search_pipeline::ComputeResults(request);
   assert(results.flatItems.empty() && results.sections.empty());
+
+  {
+    // Regression tests for VDF escapes & value-as-key, Battle.net nested
+    // protobuf vs direct ASCII path, Xbox AUMID prefix boundary, and unquoted
+    // EA DisplayIcon paths containing commas and ".exe" folder segments.
+    feathercast::games::DiscoverySources edgeSources;
+    edgeSources.steamRoot = root / L"SteamEdge";
+    Touch(edgeSources.steamRoot / L"steam.exe");
+    Write(edgeSources.steamRoot / L"steamapps" / L"appmanifest_99.acf",
+          R"("AppState"
+{
+  // Comment mentioning "name" "Bogus"
+  "LastOwner" "name"
+  "appid" "99"
+  "name" "Game \"Quoted\" \\ Title"
+  "installdir" "QuotedGame"
+  "StateFlags" "4"
+})");
+    fs::create_directories(
+        edgeSources.steamRoot / L"steamapps" / L"common" / L"QuotedGame", ec);
+
+    const fs::path eaCommaDir =
+        root / L"EA, Games" / L"foo.exe.backup";
+    Touch(eaCommaDir / L"RealGame.exe");
+    edgeSources.uninstallRecords.push_back(
+        {L"{EA-COMMA}", L"EA Comma Game", L"Electronic Arts",
+         eaCommaDir.wstring(),
+         (eaCommaDir / L"RealGame.exe").wstring() + L",0", L""});
+
+    edgeSources.battleNetExecutable = sources.battleNetExecutable;
+    const fs::path nestedBattleDir = root / L"BattleNestedDir";
+    fs::create_directories(nestedBattleDir, ec);
+    std::vector<unsigned char> nestedSettings;
+    Field(nestedSettings, 1,
+          Bytes(feathercast::extensions::WideToUtf8(nestedBattleDir.wstring())));
+    std::vector<unsigned char> nestedProduct;
+    Field(nestedProduct, 1, Bytes("wow"));
+    Field(nestedProduct, 2, Bytes("wow"));
+    Field(nestedProduct, 3, nestedSettings);
+    std::vector<unsigned char> nestedDb;
+    Field(nestedDb, 1, nestedProduct);
+    edgeSources.battleNetProductDb =
+        root / L"BattleEdge" / L"product.db";
+    WriteBytes(edgeSources.battleNetProductDb, nestedDb);
+
+    const fs::path xboxEdgeRoot = root / L"XboxEdge";
+    const fs::path xboxEdgeContent =
+        xboxEdgeRoot / L"HaloBase" / L"Content";
+    Touch(xboxEdgeContent / L"Halo.exe");
+    Write(xboxEdgeContent / L"MicrosoftGame.config",
+          R"(<?xml version="1.0"?><Game><Identity Name="Publisher.Halo"/><ExecutableList><Executable Name="Halo.exe" Id="Game"/></ExecutableList><ShellVisuals DefaultDisplayName="Halo Base"/></Game>)");
+    edgeSources.xboxGameRoots.push_back(xboxEdgeRoot);
+
+    AppEntry decoyShell;
+    decoyShell.id = L"start:decoy";
+    decoyShell.name = L"Halo Deluxe";
+    decoyShell.source = L"appx";
+    decoyShell.launchType = feathercast::app::LaunchType::AppsFolder;
+    decoyShell.launchTarget = L"Publisher.HaloDeluxe_hash!Game";
+    decoyShell.appUserModelId = decoyShell.launchTarget;
+
+    AppEntry realShell;
+    realShell.id = L"start:real";
+    realShell.name = L"Halo Store Title";
+    realShell.source = L"appx";
+    realShell.launchType = feathercast::app::LaunchType::AppsFolder;
+    realShell.launchTarget = L"Publisher.Halo_hash!Game";
+    realShell.appUserModelId = realShell.launchTarget;
+
+    const auto edgeGames = feathercast::games::DiscoverFromSources(
+        edgeSources, {decoyShell, realShell});
+    const auto* quotedSteam =
+        FindProvider(edgeGames, L"Steam", L"Game \"Quoted\" \\ Title");
+    assert(quotedSteam && quotedSteam->id == L"game:steam:99");
+    const auto* eaComma = FindProvider(edgeGames, L"EA app", L"EA Comma Game");
+    assert(eaComma &&
+           fs::path(eaComma->launchTarget) == (eaCommaDir / L"RealGame.exe"));
+    const auto* battleNested =
+        FindProvider(edgeGames, L"Battle.net", L"World of Warcraft");
+    assert(battleNested && fs::path(battleNested->path) == nestedBattleDir);
+    const auto* xboxEdge = FindProvider(edgeGames, L"Xbox", L"Halo Base");
+    assert(xboxEdge && xboxEdge->appUserModelId == realShell.appUserModelId);
+  }
 
   fs::remove_all(root, ec);
   return 0;

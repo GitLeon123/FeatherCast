@@ -41,7 +41,7 @@ enum class SettingsCategory {
   Maintenance,
 };
 
-enum class LaunchType {
+enum class LaunchType : unsigned char {
   Shortcut,
   Exe,
   AppsFolder,
@@ -370,23 +370,23 @@ struct AppEntry {
   std::wstring name;
   std::wstring path;
   std::wstring source;
-  LaunchType launchType = LaunchType::Shortcut;
   std::wstring launchTarget;
   std::wstring targetPath;
   std::wstring args;
   std::wstring cwd;
   std::wstring appUserModelId;
   std::wstring iconKey;
-  bool isGame = false;
   std::wstring gameProvider;
-  bool adminSupported = false;
-  bool systemEssential = false;
-  bool fileIsDirectory = false;
+  std::vector<std::wstring> keywords;
   long long fileLastWriteTime = 0;
   long long fileSize = 0;
   long long fileIndexedAt = 0;
+  LaunchType launchType = LaunchType::Shortcut;
+  bool isGame = false;
+  bool adminSupported = false;
+  bool systemEssential = false;
+  bool fileIsDirectory = false;
   bool fileContentMatch = false;
-  std::vector<std::wstring> keywords;
 };
 
 struct WindowEntry {
@@ -489,89 +489,567 @@ inline std::wstring PhoneKey(const PhoneItem& item) {
   return L"phone:" + item.id;
 }
 
-struct DisplayItem {
-  std::optional<feathercast::timers::Request> timerRequest;
-  std::wstring settingId;
-  bool isWindow = false;
-  bool isCommand = false;
-  bool isAction = false;
-  bool isCalculator = false;
-  bool isConversion = false;
-  bool isWebSearch = false;
-  bool isExtension = false;
-  bool isSnippet = false;
-  bool isClipboard = false;
-  bool isRunCommand = false;
-  bool isSymbol = false;
-  bool isCapability = false;
-  bool isSectionExpander = false;
-  bool isPhone = false;
-  std::optional<UtilityResult> utility;
-  AppEntry app;
-  WindowEntry window;
-  feathercast::extensions::QueryResultItem extension;
-  feathercast::snippets::Snippet snippet;
-  ClipboardEntry clipboard;
-  feathercast::run_command::Command runCommand;
-  feathercast::symbols::Symbol symbol;
-  CapabilityItem capability;
-  PhoneItem phone;
+// Value-semantic heap box used for rare/large ActionTarget payloads so
+// ActionPayload does not inflate DisplayItem's variant footprint.
+template <typename T>
+class CopyableBox {
+ public:
+  CopyableBox() = default;
+  explicit CopyableBox(T value)
+      : ptr_(std::make_unique<T>(std::move(value))) {}
+  CopyableBox(const CopyableBox& other)
+      : ptr_(other.ptr_ ? std::make_unique<T>(*other.ptr_) : nullptr) {}
+  CopyableBox& operator=(const CopyableBox& other) {
+    if (this != &other) {
+      ptr_ = other.ptr_ ? std::make_unique<T>(*other.ptr_) : nullptr;
+    }
+    return *this;
+  }
+  CopyableBox(CopyableBox&&) noexcept = default;
+  CopyableBox& operator=(CopyableBox&&) noexcept = default;
+
+  CopyableBox& operator=(T value) {
+    if (ptr_) {
+      *ptr_ = std::move(value);
+    } else {
+      ptr_ = std::make_unique<T>(std::move(value));
+    }
+    return *this;
+  }
+
+  [[nodiscard]] const T& Value() const noexcept {
+    static const T kEmpty{};
+    return ptr_ ? *ptr_ : kEmpty;
+  }
+
+  [[nodiscard]] T& MutableValue() {
+    if (!ptr_) ptr_ = std::make_unique<T>();
+    return *ptr_;
+  }
+
+  explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+ private:
+  std::unique_ptr<T> ptr_;
+};
+
+struct CommandPayload {
   CommandKind command = CommandKind::Settings;
-  std::wstring commandStableId;
+  std::wstring stableId;
+  std::wstring name;
+  std::vector<std::wstring> keywords;
+};
+
+struct ActionPayload {
   ActionKind action = ActionKind::None;
-  ActionTarget actionTarget;
-  std::wstring commandName;
-  std::wstring commandDetail;
-  std::vector<std::wstring> commandKeywords;
-  std::wstring calculationExpression;
-  std::wstring calculationResult;
-  std::wstring webSearchUrl;
-  std::wstring webSearchLabel;
+  CopyableBox<ActionTarget> target;
+  std::wstring name;
+  std::vector<std::wstring> keywords;
+};
+
+struct CalculationPayload {
+  bool isConversion = false;
+  std::wstring expression;
+  std::wstring result;
+  std::vector<std::wstring> keywords;
+};
+
+struct WebSearchPayload {
+  std::wstring url;
+  std::wstring label;
+};
+
+struct ExtensionPayload {
+  feathercast::extensions::QueryResultItem item;
+  std::vector<std::wstring> keywords;
+};
+
+struct SnippetPayload {
+  feathercast::snippets::Snippet snippet;
+  std::vector<std::wstring> keywords;
+};
+
+struct ClipboardPayload {
+  ClipboardEntry entry;
+  std::vector<std::wstring> keywords;
+};
+
+struct RunCommandPayload {
+  feathercast::run_command::Command command;
+  std::vector<std::wstring> keywords;
+};
+
+struct SymbolPayload {
+  feathercast::symbols::Symbol symbol;
+  std::vector<std::wstring> keywords;
+};
+
+struct TimerPayload {
+  feathercast::timers::Request request;
+  std::wstring name;
+  std::vector<std::wstring> keywords;
+};
+
+struct SettingPayload {
+  std::wstring settingId;
+  std::wstring name;
+  std::vector<std::wstring> keywords;
+};
+
+struct SectionExpanderPayload {
   std::wstring sectionTitle;
   std::size_t hiddenResultCount = 0;
+};
+
+using DisplayPayload = std::variant<
+    AppEntry, WindowEntry, CommandPayload, ActionPayload, CalculationPayload,
+    WebSearchPayload, ExtensionPayload, SnippetPayload, ClipboardPayload,
+    RunCommandPayload, SymbolPayload, CapabilityItem, PhoneItem, UtilityResult,
+    TimerPayload, SettingPayload, SectionExpanderPayload>;
+
+struct DisplayItem {
+  DisplayPayload payload;
+  std::wstring commandDetail;
+
+  [[nodiscard]] bool IsApp() const noexcept {
+    return std::holds_alternative<AppEntry>(payload);
+  }
+  [[nodiscard]] bool IsWindow() const noexcept {
+    return std::holds_alternative<WindowEntry>(payload);
+  }
+  [[nodiscard]] bool IsCommand() const noexcept {
+    return std::holds_alternative<CommandPayload>(payload);
+  }
+  [[nodiscard]] bool IsAction() const noexcept {
+    return std::holds_alternative<ActionPayload>(payload);
+  }
+  [[nodiscard]] bool IsCalculator() const noexcept {
+    const auto* calc = std::get_if<CalculationPayload>(&payload);
+    return calc && !calc->isConversion;
+  }
+  [[nodiscard]] bool IsConversion() const noexcept {
+    const auto* calc = std::get_if<CalculationPayload>(&payload);
+    return calc && calc->isConversion;
+  }
+  [[nodiscard]] bool IsWebSearch() const noexcept {
+    return std::holds_alternative<WebSearchPayload>(payload);
+  }
+  [[nodiscard]] bool IsExtension() const noexcept {
+    return std::holds_alternative<ExtensionPayload>(payload);
+  }
+  [[nodiscard]] bool IsSnippet() const noexcept {
+    return std::holds_alternative<SnippetPayload>(payload);
+  }
+  [[nodiscard]] bool IsClipboard() const noexcept {
+    return std::holds_alternative<ClipboardPayload>(payload);
+  }
+  [[nodiscard]] bool IsRunCommand() const noexcept {
+    return std::holds_alternative<RunCommandPayload>(payload);
+  }
+  [[nodiscard]] bool IsSymbol() const noexcept {
+    return std::holds_alternative<SymbolPayload>(payload);
+  }
+  [[nodiscard]] bool IsCapability() const noexcept {
+    return std::holds_alternative<CapabilityItem>(payload);
+  }
+  [[nodiscard]] bool IsSectionExpander() const noexcept {
+    return std::holds_alternative<SectionExpanderPayload>(payload);
+  }
+  [[nodiscard]] bool IsPhone() const noexcept {
+    return std::holds_alternative<PhoneItem>(payload);
+  }
+  [[nodiscard]] bool HasUtility() const noexcept {
+    return std::holds_alternative<UtilityResult>(payload);
+  }
+  [[nodiscard]] bool HasTimer() const noexcept {
+    return std::holds_alternative<TimerPayload>(payload);
+  }
+  [[nodiscard]] bool HasSetting() const noexcept {
+    const auto* setting = std::get_if<SettingPayload>(&payload);
+    return setting && !setting->settingId.empty();
+  }
+
+  [[nodiscard]] const AppEntry* TryApp() const noexcept {
+    return std::get_if<AppEntry>(&payload);
+  }
+  [[nodiscard]] const AppEntry& App() const noexcept {
+    static const AppEntry kEmpty{};
+    if (const auto* value = std::get_if<AppEntry>(&payload)) return *value;
+    return kEmpty;
+  }
+  AppEntry& MutableApp() {
+    if (auto* value = std::get_if<AppEntry>(&payload)) return *value;
+    return payload.emplace<AppEntry>();
+  }
+
+  [[nodiscard]] const WindowEntry* TryWindow() const noexcept {
+    return std::get_if<WindowEntry>(&payload);
+  }
+  [[nodiscard]] const WindowEntry& Window() const noexcept {
+    static const WindowEntry kEmpty{};
+    if (const auto* value = std::get_if<WindowEntry>(&payload)) return *value;
+    return kEmpty;
+  }
+  WindowEntry& MutableWindow() {
+    if (auto* value = std::get_if<WindowEntry>(&payload)) return *value;
+    return payload.emplace<WindowEntry>();
+  }
+
+  [[nodiscard]] const CommandPayload* TryCommand() const noexcept {
+    return std::get_if<CommandPayload>(&payload);
+  }
+  [[nodiscard]] const CommandPayload& Command() const noexcept {
+    static const CommandPayload kEmpty{};
+    if (const auto* value = std::get_if<CommandPayload>(&payload)) return *value;
+    return kEmpty;
+  }
+  CommandPayload& MutableCommand() {
+    if (auto* value = std::get_if<CommandPayload>(&payload)) return *value;
+    return payload.emplace<CommandPayload>();
+  }
+
+  [[nodiscard]] const ActionPayload* TryAction() const noexcept {
+    return std::get_if<ActionPayload>(&payload);
+  }
+  [[nodiscard]] const ActionPayload& Action() const noexcept {
+    static const ActionPayload kEmpty{};
+    if (const auto* value = std::get_if<ActionPayload>(&payload)) return *value;
+    return kEmpty;
+  }
+  ActionPayload& MutableAction() {
+    if (auto* value = std::get_if<ActionPayload>(&payload)) return *value;
+    return payload.emplace<ActionPayload>();
+  }
+
+  [[nodiscard]] const CalculationPayload* TryCalculation() const noexcept {
+    return std::get_if<CalculationPayload>(&payload);
+  }
+  [[nodiscard]] const CalculationPayload& Calculation() const noexcept {
+    static const CalculationPayload kEmpty{};
+    if (const auto* value = std::get_if<CalculationPayload>(&payload)) {
+      return *value;
+    }
+    return kEmpty;
+  }
+  CalculationPayload& MutableCalculation() {
+    if (auto* value = std::get_if<CalculationPayload>(&payload)) return *value;
+    return payload.emplace<CalculationPayload>();
+  }
+
+  [[nodiscard]] const WebSearchPayload* TryWebSearch() const noexcept {
+    return std::get_if<WebSearchPayload>(&payload);
+  }
+  [[nodiscard]] const WebSearchPayload& WebSearch() const noexcept {
+    static const WebSearchPayload kEmpty{};
+    if (const auto* value = std::get_if<WebSearchPayload>(&payload)) {
+      return *value;
+    }
+    return kEmpty;
+  }
+  WebSearchPayload& MutableWebSearch() {
+    if (auto* value = std::get_if<WebSearchPayload>(&payload)) return *value;
+    return payload.emplace<WebSearchPayload>();
+  }
+
+  [[nodiscard]] const ExtensionPayload* TryExtensionPayload() const noexcept {
+    return std::get_if<ExtensionPayload>(&payload);
+  }
+  [[nodiscard]] const feathercast::extensions::QueryResultItem& Extension()
+      const noexcept {
+    static const feathercast::extensions::QueryResultItem kEmpty{};
+    if (const auto* value = std::get_if<ExtensionPayload>(&payload)) {
+      return value->item;
+    }
+    return kEmpty;
+  }
+  ExtensionPayload& MutableExtensionPayload() {
+    if (auto* value = std::get_if<ExtensionPayload>(&payload)) return *value;
+    return payload.emplace<ExtensionPayload>();
+  }
+
+  [[nodiscard]] const SnippetPayload* TrySnippetPayload() const noexcept {
+    return std::get_if<SnippetPayload>(&payload);
+  }
+  [[nodiscard]] const feathercast::snippets::Snippet& Snippet()
+      const noexcept {
+    static const feathercast::snippets::Snippet kEmpty{};
+    if (const auto* value = std::get_if<SnippetPayload>(&payload)) {
+      return value->snippet;
+    }
+    return kEmpty;
+  }
+  SnippetPayload& MutableSnippetPayload() {
+    if (auto* value = std::get_if<SnippetPayload>(&payload)) return *value;
+    return payload.emplace<SnippetPayload>();
+  }
+
+  [[nodiscard]] const ClipboardPayload* TryClipboardPayload() const noexcept {
+    return std::get_if<ClipboardPayload>(&payload);
+  }
+  [[nodiscard]] const ClipboardEntry& Clipboard() const noexcept {
+    static const ClipboardEntry kEmpty{};
+    if (const auto* value = std::get_if<ClipboardPayload>(&payload)) {
+      return value->entry;
+    }
+    return kEmpty;
+  }
+  ClipboardPayload& MutableClipboardPayload() {
+    if (auto* value = std::get_if<ClipboardPayload>(&payload)) return *value;
+    return payload.emplace<ClipboardPayload>();
+  }
+
+  [[nodiscard]] const RunCommandPayload* TryRunCommandPayload() const noexcept {
+    return std::get_if<RunCommandPayload>(&payload);
+  }
+  [[nodiscard]] const feathercast::run_command::Command& RunCommand()
+      const noexcept {
+    static const feathercast::run_command::Command kEmpty{};
+    if (const auto* value = std::get_if<RunCommandPayload>(&payload)) {
+      return value->command;
+    }
+    return kEmpty;
+  }
+  RunCommandPayload& MutableRunCommandPayload() {
+    if (auto* value = std::get_if<RunCommandPayload>(&payload)) return *value;
+    return payload.emplace<RunCommandPayload>();
+  }
+
+  [[nodiscard]] const SymbolPayload* TrySymbolPayload() const noexcept {
+    return std::get_if<SymbolPayload>(&payload);
+  }
+  [[nodiscard]] const feathercast::symbols::Symbol& Symbol() const noexcept {
+    static const feathercast::symbols::Symbol kEmpty{};
+    if (const auto* value = std::get_if<SymbolPayload>(&payload)) {
+      return value->symbol;
+    }
+    return kEmpty;
+  }
+  SymbolPayload& MutableSymbolPayload() {
+    if (auto* value = std::get_if<SymbolPayload>(&payload)) return *value;
+    return payload.emplace<SymbolPayload>();
+  }
+
+  [[nodiscard]] const CapabilityItem* TryCapability() const noexcept {
+    return std::get_if<CapabilityItem>(&payload);
+  }
+  [[nodiscard]] const CapabilityItem& Capability() const noexcept {
+    static const CapabilityItem kEmpty{};
+    if (const auto* value = std::get_if<CapabilityItem>(&payload)) {
+      return *value;
+    }
+    return kEmpty;
+  }
+  CapabilityItem& MutableCapability() {
+    if (auto* value = std::get_if<CapabilityItem>(&payload)) return *value;
+    return payload.emplace<CapabilityItem>();
+  }
+
+  [[nodiscard]] const PhoneItem* TryPhone() const noexcept {
+    return std::get_if<PhoneItem>(&payload);
+  }
+  [[nodiscard]] const PhoneItem& Phone() const noexcept {
+    static const PhoneItem kEmpty{};
+    if (const auto* value = std::get_if<PhoneItem>(&payload)) return *value;
+    return kEmpty;
+  }
+  PhoneItem& MutablePhone() {
+    if (auto* value = std::get_if<PhoneItem>(&payload)) return *value;
+    return payload.emplace<PhoneItem>();
+  }
+
+  [[nodiscard]] const UtilityResult* TryUtility() const noexcept {
+    return std::get_if<UtilityResult>(&payload);
+  }
+  [[nodiscard]] const UtilityResult& Utility() const noexcept {
+    static const UtilityResult kEmpty{};
+    if (const auto* value = std::get_if<UtilityResult>(&payload)) return *value;
+    return kEmpty;
+  }
+  UtilityResult& MutableUtility() {
+    if (auto* value = std::get_if<UtilityResult>(&payload)) return *value;
+    return payload.emplace<UtilityResult>();
+  }
+
+  [[nodiscard]] const TimerPayload* TryTimer() const noexcept {
+    return std::get_if<TimerPayload>(&payload);
+  }
+  [[nodiscard]] const feathercast::timers::Request* TimerRequest()
+      const noexcept {
+    const auto* value = std::get_if<TimerPayload>(&payload);
+    return value ? &value->request : nullptr;
+  }
+  TimerPayload& MutableTimer() {
+    if (auto* value = std::get_if<TimerPayload>(&payload)) return *value;
+    return payload.emplace<TimerPayload>();
+  }
+
+  [[nodiscard]] const SettingPayload* TrySetting() const noexcept {
+    return std::get_if<SettingPayload>(&payload);
+  }
+  [[nodiscard]] const std::wstring& SettingId() const noexcept {
+    static const std::wstring kEmpty{};
+    if (const auto* value = std::get_if<SettingPayload>(&payload)) {
+      return value->settingId;
+    }
+    return kEmpty;
+  }
+  SettingPayload& MutableSetting() {
+    if (auto* value = std::get_if<SettingPayload>(&payload)) return *value;
+    return payload.emplace<SettingPayload>();
+  }
+
+  [[nodiscard]] const SectionExpanderPayload* TrySectionExpander()
+      const noexcept {
+    return std::get_if<SectionExpanderPayload>(&payload);
+  }
+  [[nodiscard]] const SectionExpanderPayload& SectionExpander() const noexcept {
+    static const SectionExpanderPayload kEmpty{};
+    if (const auto* value = std::get_if<SectionExpanderPayload>(&payload)) {
+      return *value;
+    }
+    return kEmpty;
+  }
+  SectionExpanderPayload& MutableSectionExpander() {
+    if (auto* value = std::get_if<SectionExpanderPayload>(&payload)) {
+      return *value;
+    }
+    return payload.emplace<SectionExpanderPayload>();
+  }
+
+  [[nodiscard]] CommandKind CommandKindValue() const noexcept {
+    const auto* cmd = std::get_if<CommandPayload>(&payload);
+    return cmd ? cmd->command : CommandKind::Settings;
+  }
+  [[nodiscard]] const std::wstring& CommandStableId() const noexcept {
+    static const std::wstring kEmpty{};
+    const auto* cmd = std::get_if<CommandPayload>(&payload);
+    return cmd ? cmd->stableId : kEmpty;
+  }
+  [[nodiscard]] ActionKind ActionKindValue() const noexcept {
+    const auto* act = std::get_if<ActionPayload>(&payload);
+    return act ? act->action : ActionKind::None;
+  }
+  [[nodiscard]] const ActionTarget& ActionTargetValue() const noexcept {
+    static const ActionTarget kEmpty{};
+    const auto* act = std::get_if<ActionPayload>(&payload);
+    return act ? act->target.Value() : kEmpty;
+  }
+  [[nodiscard]] const std::wstring& CommandName() const noexcept {
+    static const std::wstring kEmpty{};
+    if (const auto* cmd = std::get_if<CommandPayload>(&payload)) return cmd->name;
+    if (const auto* act = std::get_if<ActionPayload>(&payload)) return act->name;
+    if (const auto* t = std::get_if<TimerPayload>(&payload)) return t->name;
+    if (const auto* s = std::get_if<SettingPayload>(&payload)) return s->name;
+    return kEmpty;
+  }
+  [[nodiscard]] const std::vector<std::wstring>& CommandKeywords()
+      const noexcept {
+    static const std::vector<std::wstring> kEmpty{};
+    if (const auto* cmd = std::get_if<CommandPayload>(&payload)) return cmd->keywords;
+    if (const auto* act = std::get_if<ActionPayload>(&payload)) return act->keywords;
+    if (const auto* calc = std::get_if<CalculationPayload>(&payload)) return calc->keywords;
+    if (const auto* ext = std::get_if<ExtensionPayload>(&payload)) return ext->keywords;
+    if (const auto* snip = std::get_if<SnippetPayload>(&payload)) return snip->keywords;
+    if (const auto* clip = std::get_if<ClipboardPayload>(&payload)) return clip->keywords;
+    if (const auto* run = std::get_if<RunCommandPayload>(&payload)) return run->keywords;
+    if (const auto* sym = std::get_if<SymbolPayload>(&payload)) return sym->keywords;
+    if (const auto* t = std::get_if<TimerPayload>(&payload)) return t->keywords;
+    if (const auto* s = std::get_if<SettingPayload>(&payload)) return s->keywords;
+    return kEmpty;
+  }
+  [[nodiscard]] const std::wstring& CalculationExpression() const noexcept {
+    return Calculation().expression;
+  }
+  [[nodiscard]] const std::wstring& CalculationResult() const noexcept {
+    return Calculation().result;
+  }
+  [[nodiscard]] const std::wstring& WebSearchUrl() const noexcept {
+    return WebSearch().url;
+  }
+  [[nodiscard]] const std::wstring& WebSearchLabel() const noexcept {
+    return WebSearch().label;
+  }
+  [[nodiscard]] const std::wstring& SectionTitle() const noexcept {
+    return SectionExpander().sectionTitle;
+  }
+  [[nodiscard]] std::size_t HiddenResultCount() const noexcept {
+    return SectionExpander().hiddenResultCount;
+  }
 
   std::wstring InvocationKey() const {
-    if (isCommand) {
+    if (const auto* cmd = std::get_if<CommandPayload>(&payload)) {
       return feathercast::core::StableInvocationKey(
-          L"command", !commandStableId.empty() ? commandStableId : commandName);
+          L"command", !cmd->stableId.empty() ? cmd->stableId : cmd->name);
     }
-    if (isSnippet) {
-      return feathercast::core::StableInvocationKey(L"snippet", snippet.keyword);
+    if (const auto* snip = std::get_if<SnippetPayload>(&payload)) {
+      return feathercast::core::StableInvocationKey(L"snippet",
+                                                    snip->snippet.keyword);
     }
-    if (app.source == L"quicklink" || app.source == L"script" || app.source == L"workspace") {
-      const auto prefix = app.source + L":";
-      const std::wstring token =
-          app.id.rfind(prefix, 0) == 0 ? app.id.substr(prefix.size()) : app.id;
-      return feathercast::core::StableInvocationKey(app.source, token);
+    if (const auto* app = std::get_if<AppEntry>(&payload)) {
+      if (app->source == L"quicklink" || app->source == L"script" ||
+          app->source == L"workspace") {
+        const auto prefix = app->source + L":";
+        const std::wstring token = app->id.rfind(prefix, 0) == 0
+                                       ? app->id.substr(prefix.size())
+                                       : app->id;
+        return feathercast::core::StableInvocationKey(app->source, token);
+      }
     }
     return Key();
   }
 
   std::wstring Key() const {
-    if (isSectionExpander) return L"expand:" + sectionTitle;
-    if (timerRequest) return L"timer:" + std::to_wstring(timerRequest->id) + L":" + std::to_wstring(static_cast<int>(timerRequest->action));
-    if (!settingId.empty()) return L"setting:" + settingId;
-    if (isCapability) return L"capability:" + capability.stableId;
-    if (isCalculator) return L"calc:" + calculationExpression;
-    if (isConversion) return L"conv:" + calculationExpression;
-    if (isWebSearch) return L"web:" + webSearchUrl;
-    if (isExtension) return L"ext:" + extension.pluginId + L":" + extension.id;
-    if (isSnippet) return L"snippet:" + snippet.keyword;
-    if (isClipboard) return L"clip:" + clipboard.id;
-    if (isPhone) return PhoneKey(phone);
-    if (isRunCommand) {
-      return L"run:" + std::to_wstring(static_cast<int>(runCommand.kind)) +
-             L":" + runCommand.target;
+    if (const auto* exp = std::get_if<SectionExpanderPayload>(&payload)) {
+      return L"expand:" + exp->sectionTitle;
     }
-    if (isSymbol) return L"symbol:" + symbol.value;
-    if (utility) return L"utility:" + utility->stableId;
-    if (isCommand) {
-      return L"cmd:" + std::to_wstring(static_cast<int>(command));
+    if (const auto* t = std::get_if<TimerPayload>(&payload)) {
+      return L"timer:" + std::to_wstring(t->request.id) + L":" +
+             std::to_wstring(static_cast<int>(t->request.action));
     }
-    if (isAction) {
+    if (const auto* s = std::get_if<SettingPayload>(&payload);
+        s && !s->settingId.empty()) {
+      return L"setting:" + s->settingId;
+    }
+    if (const auto* cap = std::get_if<CapabilityItem>(&payload)) {
+      return L"capability:" + cap->stableId;
+    }
+    if (const auto* calc = std::get_if<CalculationPayload>(&payload)) {
+      return (calc->isConversion ? L"conv:" : L"calc:") + calc->expression;
+    }
+    if (const auto* web = std::get_if<WebSearchPayload>(&payload)) {
+      return L"web:" + web->url;
+    }
+    if (const auto* ext = std::get_if<ExtensionPayload>(&payload)) {
+      return L"ext:" + ext->item.pluginId + L":" + ext->item.id;
+    }
+    if (const auto* snip = std::get_if<SnippetPayload>(&payload)) {
+      return L"snippet:" + snip->snippet.keyword;
+    }
+    if (const auto* clip = std::get_if<ClipboardPayload>(&payload)) {
+      return L"clip:" + clip->entry.id;
+    }
+    if (const auto* p = std::get_if<PhoneItem>(&payload)) {
+      return PhoneKey(*p);
+    }
+    if (const auto* run = std::get_if<RunCommandPayload>(&payload)) {
+      return L"run:" + std::to_wstring(static_cast<int>(run->command.kind)) +
+             L":" + run->command.target;
+    }
+    if (const auto* sym = std::get_if<SymbolPayload>(&payload)) {
+      return L"symbol:" + sym->symbol.value;
+    }
+    if (const auto* util = std::get_if<UtilityResult>(&payload)) {
+      return L"utility:" + util->stableId;
+    }
+    if (const auto* cmd = std::get_if<CommandPayload>(&payload)) {
+      return L"cmd:" + std::to_wstring(static_cast<int>(cmd->command));
+    }
+    if (const auto* act = std::get_if<ActionPayload>(&payload)) {
+      const auto& actionTarget = act->target.Value();
       std::wstring target;
-      if (const auto* clipboardTarget = std::get_if<ClipboardEntry>(&actionTarget)) target = clipboardTarget->id;
-      if (const auto* windowTarget = std::get_if<WindowEntry>(&actionTarget)) {
+      if (const auto* clipboardTarget = std::get_if<ClipboardEntry>(&actionTarget)) {
+        target = clipboardTarget->id;
+      } else if (const auto* windowTarget = std::get_if<WindowEntry>(&actionTarget)) {
         target = std::to_wstring(
             reinterpret_cast<std::uintptr_t>(windowTarget->hwnd));
       } else if (const auto* appTarget = std::get_if<AppEntry>(&actionTarget)) {
@@ -589,51 +1067,80 @@ struct DisplayItem {
           target += L"#" + std::to_wstring(phoneTarget->actionIndex);
         }
       }
-      return L"act:" + std::to_wstring(static_cast<int>(action)) + L":" +
+      return L"act:" + std::to_wstring(static_cast<int>(act->action)) + L":" +
              target;
     }
-    if (isWindow) {
+    if (const auto* win = std::get_if<WindowEntry>(&payload)) {
       return L"win:" +
-             std::to_wstring(reinterpret_cast<std::uintptr_t>(window.hwnd));
+             std::to_wstring(reinterpret_cast<std::uintptr_t>(win->hwnd));
     }
-    return !app.id.empty() ? app.id : app.path;
+    if (const auto* app = std::get_if<AppEntry>(&payload)) {
+      return !app->id.empty() ? app->id : app->path;
+    }
+    return L"";
   }
 
   std::wstring Name() const {
-    if (isSectionExpander) return L"Show all " + sectionTitle;
-    if (timerRequest || !settingId.empty()) return commandName;
-    if (isCapability) return capability.title;
-    if (isCalculator || isConversion) return calculationResult;
-    if (isWebSearch) return webSearchLabel;
-    if (isExtension) return extension.title;
-    if (isSnippet) return snippet.name;
-    if (isClipboard) return clipboard.preview;
-    if (isPhone) return phone.title;
-    if (isRunCommand) return runCommand.label;
-    if (isSymbol) return symbol.label;
-    if (utility) return utility->title;
-    if (isCommand || isAction) return commandName;
-    return isWindow ? window.name : app.name;
+    if (const auto* exp = std::get_if<SectionExpanderPayload>(&payload)) {
+      return L"Show all " + exp->sectionTitle;
+    }
+    if (const auto* t = std::get_if<TimerPayload>(&payload)) return t->name;
+    if (const auto* s = std::get_if<SettingPayload>(&payload);
+        s && !s->settingId.empty()) {
+      return s->name;
+    }
+    if (const auto* cap = std::get_if<CapabilityItem>(&payload)) {
+      return cap->title;
+    }
+    if (const auto* calc = std::get_if<CalculationPayload>(&payload)) {
+      return calc->result;
+    }
+    if (const auto* web = std::get_if<WebSearchPayload>(&payload)) {
+      return web->label;
+    }
+    if (const auto* ext = std::get_if<ExtensionPayload>(&payload)) {
+      return ext->item.title;
+    }
+    if (const auto* snip = std::get_if<SnippetPayload>(&payload)) {
+      return snip->snippet.name;
+    }
+    if (const auto* clip = std::get_if<ClipboardPayload>(&payload)) {
+      return clip->entry.preview;
+    }
+    if (const auto* p = std::get_if<PhoneItem>(&payload)) return p->title;
+    if (const auto* run = std::get_if<RunCommandPayload>(&payload)) {
+      return run->command.label;
+    }
+    if (const auto* sym = std::get_if<SymbolPayload>(&payload)) {
+      return sym->symbol.label;
+    }
+    if (const auto* util = std::get_if<UtilityResult>(&payload)) {
+      return util->title;
+    }
+    if (const auto* cmd = std::get_if<CommandPayload>(&payload)) {
+      return cmd->name;
+    }
+    if (const auto* act = std::get_if<ActionPayload>(&payload)) {
+      return act->name;
+    }
+    if (const auto* win = std::get_if<WindowEntry>(&payload)) return win->name;
+    if (const auto* app = std::get_if<AppEntry>(&payload)) return app->name;
+    return L"";
   }
 
   std::wstring IconKey() const {
-    if (isSectionExpander) return L"";
-    if (timerRequest || !settingId.empty()) return L"";
-    if (isCapability) return L"";
-    if (isCalculator || isConversion || isWebSearch || isRunCommand ||
-        isSymbol || utility) {
+    if (const auto* ext = std::get_if<ExtensionPayload>(&payload)) {
+      return ext->item.iconPath;
+    }
+    if (const auto* p = std::get_if<PhoneItem>(&payload)) {
+      if (!p->hasImage) return L"";
+      if (p->kind == PhoneItemKind::Notification) return L"phone-icon:" + p->id;
+      if (p->kind == PhoneItemKind::Photo) return L"phone-thumb:" + p->id;
+      if (p->kind == PhoneItemKind::Media) return p->imageKey;
       return L"";
     }
-    if (isExtension) return extension.iconPath;
-    if (isSnippet || isClipboard) return L"";
-    if (isPhone) {
-      if (!phone.hasImage) return L"";
-      if (phone.kind == PhoneItemKind::Notification) return L"phone-icon:" + phone.id;
-      if (phone.kind == PhoneItemKind::Photo) return L"phone-thumb:" + phone.id;
-      if (phone.kind == PhoneItemKind::Media) return phone.imageKey;
-      return L"";
-    }
-    if (isAction) {
+    if (const auto* act = std::get_if<ActionPayload>(&payload)) {
+      const auto& actionTarget = act->target.Value();
       if (const auto* windowTarget = std::get_if<WindowEntry>(&actionTarget)) {
         return !windowTarget->iconKey.empty() ? windowTarget->iconKey
                                               : windowTarget->exe;
@@ -644,14 +1151,25 @@ struct DisplayItem {
       }
       return L"";
     }
-    if (isCommand) return L"";
-    return isWindow
-               ? (!window.iconKey.empty() ? window.iconKey : window.exe)
-               : (!app.iconKey.empty()
-                      ? app.iconKey
-                      : (app.isGame ? std::wstring{} : app.path));
+    if (const auto* win = std::get_if<WindowEntry>(&payload)) {
+      return !win->iconKey.empty() ? win->iconKey : win->exe;
+    }
+    if (const auto* app = std::get_if<AppEntry>(&payload)) {
+      return !app->iconKey.empty()
+                 ? app->iconKey
+                 : (app->isGame ? std::wstring{} : app->path);
+    }
+    return L"";
   }
 };
+
+static_assert(
+    sizeof(DisplayItem) <= sizeof(AppEntry) + sizeof(std::wstring) + 16,
+    "DisplayItem payload must stay bounded by AppEntry via std::variant");
+#if !defined(_ITERATOR_DEBUG_LEVEL) || _ITERATOR_DEBUG_LEVEL == 0
+static_assert(sizeof(DisplayItem) <= 464,
+              "DisplayItem Release footprint must stay compact via std::variant");
+#endif
 
 struct Section {
   std::wstring title;
@@ -662,18 +1180,25 @@ struct SearchSnapshot {
   std::size_t retainedBytes = 0;
   std::vector<DisplayItem> pool;
   std::vector<feathercast::core::PreparedSearchItem> searchItems;
-  std::vector<DisplayItem> appItems;
-  std::vector<DisplayItem> pinned;
-  std::vector<DisplayItem> recent;
-  std::vector<DisplayItem> windowItems;
-  std::vector<DisplayItem> system;
-  std::vector<DisplayItem> systemFolders;
-  std::vector<DisplayItem> commandItems;
-  std::vector<DisplayItem> snippetItems;
-  std::vector<DisplayItem> clipboardItems;
+  // Indices into `pool` (each DisplayItem is stored once in `pool`).
+  std::vector<std::uint32_t> appItems;
+  std::vector<std::uint32_t> pinned;
+  std::vector<std::uint32_t> recent;
+  std::vector<std::uint32_t> windowItems;
+  std::vector<std::uint32_t> system;
+  std::vector<std::uint32_t> systemFolders;
+  std::vector<std::uint32_t> commandItems;
+  std::vector<std::uint32_t> snippetItems;
+  std::vector<std::uint32_t> clipboardItems;
   std::vector<feathercast::core::SearchItem> clipboardSearchItems;
-  std::vector<DisplayItem> gameItems;
+  std::vector<std::uint32_t> gameItems;
   std::vector<feathercast::core::SearchItem> gameSearchItems;
+
+  std::uint32_t AddToPool(DisplayItem item) {
+    const auto index = static_cast<std::uint32_t>(pool.size());
+    pool.push_back(std::move(item));
+    return index;
+  }
 };
 
 struct SnapshotBuildRequest {

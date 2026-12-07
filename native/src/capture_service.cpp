@@ -29,6 +29,7 @@
 #include <mutex>
 #include <system_error>
 #include <thread>
+#include <utility>
 
 namespace feathercast::capture {
 namespace {
@@ -215,6 +216,48 @@ bool PublishClipboard(const std::vector<std::uint8_t>& pixels, int width,
   return published;
 }
 
+struct DesktopDcGuard {
+  HDC dc = nullptr;
+  explicit DesktopDcGuard(HDC value) noexcept : dc(value) {}
+  ~DesktopDcGuard() {
+    if (dc) ReleaseDC(nullptr, dc);
+  }
+  DesktopDcGuard(const DesktopDcGuard&) = delete;
+  DesktopDcGuard& operator=(const DesktopDcGuard&) = delete;
+};
+
+struct MemoryDcGuard {
+  HDC dc = nullptr;
+  explicit MemoryDcGuard(HDC value) noexcept : dc(value) {}
+  ~MemoryDcGuard() {
+    if (dc) DeleteDC(dc);
+  }
+  MemoryDcGuard(const MemoryDcGuard&) = delete;
+  MemoryDcGuard& operator=(const MemoryDcGuard&) = delete;
+};
+
+struct GdiObjectGuard {
+  HGDIOBJ object = nullptr;
+  explicit GdiObjectGuard(HGDIOBJ value) noexcept : object(value) {}
+  ~GdiObjectGuard() {
+    if (object) DeleteObject(object);
+  }
+  GdiObjectGuard(const GdiObjectGuard&) = delete;
+  GdiObjectGuard& operator=(const GdiObjectGuard&) = delete;
+};
+
+struct SelectObjectGuard {
+  HDC dc = nullptr;
+  HGDIOBJ previous = nullptr;
+  SelectObjectGuard(HDC targetDc, HGDIOBJ prev) noexcept
+      : dc(targetDc), previous(prev) {}
+  ~SelectObjectGuard() {
+    if (dc && previous) SelectObject(dc, previous);
+  }
+  SelectObjectGuard(const SelectObjectGuard&) = delete;
+  SelectObjectGuard& operator=(const SelectObjectGuard&) = delete;
+};
+
 std::vector<std::uint8_t> CaptureDesktopPixels(PixelRect bounds) {
   const int width = bounds.Width();
   const int height = bounds.Height();
@@ -227,11 +270,10 @@ std::vector<std::uint8_t> CaptureDesktopPixels(PixelRect bounds) {
     throw std::runtime_error("Invalid screenshot dimensions.");
   }
 
-  HDC screen = GetDC(nullptr);
-  if (!screen) throw std::runtime_error("Could not access the desktop.");
-  HDC memory = CreateCompatibleDC(screen);
-  if (!memory) {
-    ReleaseDC(nullptr, screen);
+  DesktopDcGuard screen{GetDC(nullptr)};
+  if (!screen.dc) throw std::runtime_error("Could not access the desktop.");
+  MemoryDcGuard memory{CreateCompatibleDC(screen.dc)};
+  if (!memory.dc) {
     throw std::runtime_error("Could not create the screenshot surface.");
   }
 
@@ -243,27 +285,21 @@ std::vector<std::uint8_t> CaptureDesktopPixels(PixelRect bounds) {
   info.bmiHeader.biBitCount = 32;
   info.bmiHeader.biCompression = BI_RGB;
   void* bits = nullptr;
-  HBITMAP bitmap =
-      CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
-  HGDIOBJ previous = bitmap ? SelectObject(memory, bitmap) : nullptr;
+  GdiObjectGuard bitmap{
+      CreateDIBSection(screen.dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0)};
+  SelectObjectGuard selected{
+      memory.dc, bitmap.object ? SelectObject(memory.dc, bitmap.object) : nullptr};
   const bool copied =
-      bitmap && previous &&
-      BitBlt(memory, 0, 0, width, height, screen, bounds.left, bounds.top,
+      bitmap.object && selected.previous && bits &&
+      BitBlt(memory.dc, 0, 0, width, height, screen.dc, bounds.left, bounds.top,
              SRCCOPY | CAPTUREBLT);
-
-  std::vector<std::uint8_t> pixels;
-  if (copied) {
-    const std::size_t byteCount =
-        static_cast<std::size_t>(width) * height * 4;
-    pixels.assign(static_cast<std::uint8_t*>(bits),
-                  static_cast<std::uint8_t*>(bits) + byteCount);
-  }
-  if (previous) SelectObject(memory, previous);
-  if (bitmap) DeleteObject(bitmap);
-  DeleteDC(memory);
-  ReleaseDC(nullptr, screen);
   if (!copied) throw std::runtime_error("Windows could not capture the screen.");
-  return pixels;
+
+  const std::size_t byteCount =
+      static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4;
+  return std::vector<std::uint8_t>(
+      static_cast<const std::uint8_t*>(bits),
+      static_cast<const std::uint8_t*>(bits) + byteCount);
 }
 
 void EncodePng(const std::filesystem::path& path,
@@ -362,20 +398,117 @@ SinkWriter CreateSinkWriter(const std::filesystem::path& path,
   return sink;
 }
 
-void WriteVideoFrame(SinkWriter& sink,
-                     const std::vector<std::uint8_t>& topDownPixels,
+class FrameBufferPool {
+ public:
+  explicit FrameBufferPool(std::size_t maxPooled = 4) : maxPooled_(maxPooled) {}
+
+  std::vector<std::uint8_t> Acquire(std::size_t byteCount) {
+    std::vector<std::uint8_t> buffer;
+    {
+      std::lock_guard lock(mutex_);
+      if (!freeBuffers_.empty()) {
+        buffer = std::move(freeBuffers_.back());
+        freeBuffers_.pop_back();
+      }
+    }
+    buffer.resize(byteCount);
+    return buffer;
+  }
+
+  void Recycle(std::vector<std::uint8_t>&& buffer) noexcept {
+    try {
+      std::lock_guard lock(mutex_);
+      if (freeBuffers_.size() < maxPooled_) {
+        freeBuffers_.push_back(std::move(buffer));
+      }
+    } catch (...) {
+    }
+  }
+
+ private:
+  std::mutex mutex_;
+  std::vector<std::vector<std::uint8_t>> freeBuffers_;
+  std::size_t maxPooled_ = 4;
+};
+
+class PooledMediaBuffer final : public IMFMediaBuffer {
+ public:
+  PooledMediaBuffer(std::shared_ptr<FrameBufferPool> pool,
+                    std::vector<std::uint8_t> data, DWORD currentLength)
+      : pool_(std::move(pool)),
+        data_(std::move(data)),
+        currentLength_(currentLength) {}
+
+  STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+    if (!ppv) return E_POINTER;
+    if (riid == __uuidof(IUnknown) || riid == __uuidof(IMFMediaBuffer)) {
+      *ppv = static_cast<IMFMediaBuffer*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+
+  STDMETHODIMP_(ULONG) AddRef() override {
+    return refCount_.fetch_add(1ul, std::memory_order_relaxed) + 1ul;
+  }
+
+  STDMETHODIMP_(ULONG) Release() override {
+    const ULONG remaining =
+        refCount_.fetch_sub(1ul, std::memory_order_acq_rel) - 1ul;
+    if (remaining == 0) {
+      if (pool_) pool_->Recycle(std::move(data_));
+      delete this;
+    }
+    return remaining;
+  }
+
+  STDMETHODIMP Lock(BYTE** ppbBuffer, DWORD* pcbMaxLength,
+                    DWORD* pcbCurrentLength) override {
+    if (!ppbBuffer) return E_POINTER;
+    *ppbBuffer = data_.data();
+    if (pcbMaxLength) *pcbMaxLength = static_cast<DWORD>(data_.size());
+    if (pcbCurrentLength) *pcbCurrentLength = currentLength_;
+    return S_OK;
+  }
+
+  STDMETHODIMP Unlock() override { return S_OK; }
+
+  STDMETHODIMP GetCurrentLength(DWORD* pcbCurrentLength) override {
+    if (!pcbCurrentLength) return E_POINTER;
+    *pcbCurrentLength = currentLength_;
+    return S_OK;
+  }
+
+  STDMETHODIMP SetCurrentLength(DWORD cbCurrentLength) override {
+    if (cbCurrentLength > data_.size()) return E_INVALIDARG;
+    currentLength_ = cbCurrentLength;
+    return S_OK;
+  }
+
+  STDMETHODIMP GetMaxLength(DWORD* pcbMaxLength) override {
+    if (!pcbMaxLength) return E_POINTER;
+    *pcbMaxLength = static_cast<DWORD>(data_.size());
+    return S_OK;
+  }
+
+ private:
+  std::atomic<ULONG> refCount_{1};
+  std::shared_ptr<FrameBufferPool> pool_;
+  std::vector<std::uint8_t> data_;
+  DWORD currentLength_ = 0;
+};
+
+void WriteVideoFrame(SinkWriter& sink, std::shared_ptr<FrameBufferPool> pool,
+                     std::vector<std::uint8_t> topDownPixels,
                      std::uint32_t width, std::uint32_t height,
                      LONGLONG sampleTime, LONGLONG sampleDuration) {
   const DWORD stride = width * 4;
   const DWORD byteCount = stride * height;
   ComPtr<IMFMediaBuffer> buffer;
-  winrt::check_hresult(
-      MFCreateMemoryBuffer(byteCount, buffer.GetAddressOf()));
-  BYTE* destination = nullptr;
-  winrt::check_hresult(buffer->Lock(&destination, nullptr, nullptr));
-  std::memcpy(destination, topDownPixels.data(), byteCount);
-  winrt::check_hresult(buffer->Unlock());
-  winrt::check_hresult(buffer->SetCurrentLength(byteCount));
+  buffer.Attach(new PooledMediaBuffer(std::move(pool),
+                                      std::move(topDownPixels), byteCount));
 
   ComPtr<IMFSample> sample;
   winrt::check_hresult(MFCreateSample(sample.GetAddressOf()));
@@ -413,11 +546,43 @@ IDirect3DDevice CreateCaptureDevice(ComPtr<ID3D11Device>& device,
   return inspectable.as<IDirect3DDevice>();
 }
 
+template <typename T>
+struct Closable {
+  T value{nullptr};
+
+  Closable() = default;
+  explicit Closable(T initial) noexcept : value(std::move(initial)) {}
+  Closable(Closable&& other) noexcept
+      : value(std::exchange(other.value, T{nullptr})) {}
+  Closable& operator=(Closable&& other) noexcept {
+    if (this != &other) {
+      Close();
+      value = std::exchange(other.value, T{nullptr});
+    }
+    return *this;
+  }
+  Closable(const Closable&) = delete;
+  Closable& operator=(const Closable&) = delete;
+  ~Closable() { Close(); }
+
+  void Close() noexcept {
+    if (value) {
+      try {
+        value.Close();
+      } catch (...) {
+      }
+      value = nullptr;
+    }
+  }
+
+  explicit operator bool() const noexcept { return static_cast<bool>(value); }
+};
+
 struct MonitorCapture {
   MonitorSlice slice;
   GraphicsCaptureItem item{nullptr};
-  Direct3D11CaptureFramePool pool{nullptr};
-  GraphicsCaptureSession session{nullptr};
+  Closable<Direct3D11CaptureFramePool> pool;
+  Closable<GraphicsCaptureSession> session;
   ComPtr<ID3D11Texture2D> staging;
   std::vector<std::uint8_t> latest;
   std::uint32_t width = 0;
@@ -427,11 +592,13 @@ struct MonitorCapture {
 
 void DrainLatestFrame(MonitorCapture& source, ID3D11Device* device,
                       ID3D11DeviceContext* context) {
-  winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame newest{nullptr};
-  while (auto frame = source.pool.TryGetNextFrame()) newest = std::move(frame);
+  Closable<winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame> newest;
+  while (auto frame = source.pool.value.TryGetNextFrame()) {
+    newest = Closable(std::move(frame));
+  }
   if (!newest) return;
 
-  auto access = newest.Surface().as<
+  auto access = newest.value.Surface().as<
       Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
   ComPtr<ID3D11Texture2D> texture;
   winrt::check_hresult(
@@ -500,7 +667,8 @@ void ComposeFrame(const std::vector<MonitorCapture>& sources, PixelRect bounds,
   if (fullCoverage) {
     output.resize(totalBytes);
   } else {
-    output.assign(totalBytes, 0);
+    output.resize(totalBytes);
+    std::memset(output.data(), 0, totalBytes);
   }
   for (const auto& source : sources) {
     if (!source.received) continue;
@@ -688,8 +856,8 @@ bool ExcludeWindowFromCapture(HWND window) noexcept {
 // published together under the recursive eventMutex_ (so observers see
 // Started/Paused/Resumed/Stopping/Completed in transition order). Lock order
 // is eventMutex_ -> stateMutex_, eventMutex_ -> callbackMutex_, and
-// mutex_ -> stateMutex_. Workers never take mutex_, so joining a finished
-// worker while holding mutex_ cannot deadlock.
+// mutex_ -> stateMutex_. Callers always unlock mutex_ before joining worker_,
+// so FinishWorker() taking mutex_ at thread exit cannot deadlock.
 class CaptureService::Impl {
  public:
   explicit Impl(Callback callback)
@@ -729,6 +897,10 @@ class CaptureService::Impl {
     {
       std::lock_guard lock(mutex_);
       if (state_ != CaptureState::ScreenshotEditing) return false;
+      if (worker_.joinable() &&
+          worker_.get_id() == std::this_thread::get_id()) {
+        return false;
+      }
       finished = std::move(worker_);
     }
     if (finished.joinable()) finished.join();
@@ -741,16 +913,27 @@ class CaptureService::Impl {
                          CaptureState::StartingScreenshot, std::nullopt);
       if (!context) return false;
       const CaptureScope scope = context->scope;
+      ++activeWorkers_;
       try {
         worker_ = std::jthread(
             [this, draft = std::move(draft), crop,
              annotations = std::move(annotations), destination,
              scope](std::stop_token token) mutable {
-              ScreenshotOutputWorker(std::move(draft), crop,
-                                     std::move(annotations), destination,
-                                     scope, token);
+              {
+                auto localDraft = std::move(draft);
+                auto localAnnotations = std::move(annotations);
+                try {
+                  ScreenshotOutputWorker(std::move(localDraft), crop,
+                                         std::move(localAnnotations),
+                                         destination, scope, token);
+                } catch (...) {
+                }
+              }
+              FinishWorker();
             });
       } catch (...) {
+        --activeWorkers_;
+        workerExitedCv_.notify_all();
         SetState(CaptureState::ScreenshotEditing);
         throw;
       }
@@ -866,6 +1049,10 @@ class CaptureService::Impl {
       wake_.notify_all();
       worker.join();
     }
+    {
+      std::unique_lock lock(mutex_);
+      workerExitedCv_.wait(lock, [this] { return activeWorkers_ == 0; });
+    }
     SetState(CaptureState::Idle);
   }
 
@@ -918,6 +1105,20 @@ class CaptureService::Impl {
     return context_;
   }
 
+  void FinishWorker() noexcept {
+    std::jthread self;
+    {
+      std::lock_guard lock(mutex_);
+      if (worker_.joinable() &&
+          worker_.get_id() == std::this_thread::get_id()) {
+        self = std::move(worker_);
+      }
+      if (self.joinable()) self.detach();
+      --activeWorkers_;
+      workerExitedCv_.notify_all();
+    }
+  }
+
   template <typename Work>
   bool StartWorker(CaptureState startingState, CaptureOperation operation,
                    CaptureScope scope, PixelRect bounds, Work work) {
@@ -938,9 +1139,22 @@ class CaptureService::Impl {
                           Context{operation, scope, bounds})) {
         return false;
       }
+      ++activeWorkers_;
       try {
-        worker_ = std::jthread(std::move(work));
+        worker_ = std::jthread(
+            [this, work = std::move(work)](std::stop_token token) mutable {
+              {
+                auto localWork = std::move(work);
+                try {
+                  localWork(token);
+                } catch (...) {
+                }
+              }
+              FinishWorker();
+            });
       } catch (...) {
+        --activeWorkers_;
+        workerExitedCv_.notify_all();
         SetState(CaptureState::Idle);
         throw;
       }
@@ -1146,7 +1360,8 @@ class CaptureService::Impl {
 
       ComPtr<ID3D11Device> d3dDevice;
       ComPtr<ID3D11DeviceContext> d3dContext;
-      auto captureDevice = CreateCaptureDevice(d3dDevice, d3dContext);
+      Closable<IDirect3DDevice> captureDevice(
+          CreateCaptureDevice(d3dDevice, d3dContext));
       auto interop = winrt::get_activation_factory<
           GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
       std::vector<MonitorCapture> sources;
@@ -1157,14 +1372,15 @@ class CaptureService::Impl {
         winrt::check_hresult(interop->CreateForMonitor(
             slice.monitor, winrt::guid_of<GraphicsCaptureItem>(),
             winrt::put_abi(source.item)));
-        source.pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-            captureDevice, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2,
-            source.item.Size());
-        source.session = source.pool.CreateCaptureSession(source.item);
-        source.session.IsCursorCaptureEnabled(true);
+        source.pool = Closable(Direct3D11CaptureFramePool::CreateFreeThreaded(
+            captureDevice.value, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2,
+            source.item.Size()));
+        source.session =
+            Closable(source.pool.value.CreateCaptureSession(source.item));
+        source.session.value.IsCursorCaptureEnabled(true);
         sources.push_back(std::move(source));
       }
-      for (auto& source : sources) source.session.StartCapture();
+      for (auto& source : sources) source.session.value.StartCapture();
 
       const auto initialDeadline = std::chrono::steady_clock::now() + 5s;
       while (!stopRequested_ && !token.stop_requested()) {
@@ -1218,8 +1434,10 @@ class CaptureService::Impl {
         }
       }
       if (!started) {
-        sink.writer->Finalize();
-        sink.writer.Reset();
+        if (sink.writer) {
+          sink.writer->Finalize();
+          sink.writer.Reset();
+        }
         std::error_code ignored;
         std::filesystem::remove(partialPath, ignored);
         partialPath.clear();
@@ -1228,7 +1446,9 @@ class CaptureService::Impl {
         return;
       }
 
-      std::vector<std::uint8_t> composed;
+      auto frameBufferPool = std::make_shared<FrameBufferPool>(4);
+      const std::size_t frameBytes =
+          static_cast<std::size_t>(outputWidth) * outputHeight * 4;
       const auto frameInterval = RecordingTimestamp(1);
       const LONGLONG frameDuration =
           static_cast<LONGLONG>(frameInterval.count() / 100);
@@ -1248,14 +1468,15 @@ class CaptureService::Impl {
           for (auto& source : sources) {
             DrainLatestFrame(source, d3dDevice.Get(), d3dContext.Get());
           }
-          ComposeFrame(sources, bounds, outputWidth, outputHeight, composed);
+          auto framePixels = frameBufferPool->Acquire(frameBytes);
+          ComposeFrame(sources, bounds, outputWidth, outputHeight, framePixels);
           LONGLONG sampleTime = 0;
           {
             std::lock_guard lock(stateMutex_);
             sampleTime = clock_.SampleTime(QpcNow());
           }
-          WriteVideoFrame(sink, composed, outputWidth, outputHeight,
-                          sampleTime, frameDuration);
+          WriteVideoFrame(sink, frameBufferPool, std::move(framePixels),
+                          outputWidth, outputHeight, sampleTime, frameDuration);
           // Pace to the next frame slot. When encoding fell behind, skip the
           // missed slots instead of bursting frames to catch up; sample times
           // come from the capture clock, so playback speed stays correct.
@@ -1273,14 +1494,16 @@ class CaptureService::Impl {
         SetState(CaptureState::Stopping);
         finalizeAttempted = true;
         winrt::check_hresult(sink.writer->Finalize());
+        sink.writer.Reset();
       } catch (...) {
         auto failure = std::current_exception();
-        if (!finalizeAttempted) {
+        if (!finalizeAttempted && sink.writer) {
           try {
             sink.writer->Finalize();
           } catch (...) {
           }
         }
+        sink.writer.Reset();
         std::rethrow_exception(failure);
       }
       if (!MoveFileExW(partialPath.c_str(), output.finalPath.c_str(),
@@ -1301,7 +1524,9 @@ class CaptureService::Impl {
     }
   }
 
-  std::mutex mutex_;  // guards worker_
+  std::mutex mutex_;  // guards worker_ and activeWorkers_
+  std::condition_variable workerExitedCv_;
+  int activeWorkers_ = 0;
   std::mutex callbackMutex_;
   std::recursive_mutex eventMutex_;
   std::mutex stateMutex_;  // guards state_ writes, context_, and clock_

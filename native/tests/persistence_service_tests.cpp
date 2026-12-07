@@ -2,6 +2,7 @@
 #include "file_content.hpp"
 #include "filesystem_semantics.hpp"
 #include "persistence_service.hpp"
+#include "sqlite3.h"
 #include "test_framework.hpp"
 
 #include <windows.h>
@@ -14,6 +15,7 @@
 #include <iterator>
 #include <mutex>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <variant>
@@ -221,13 +223,33 @@ int main() {
       }
       return nullptr;
     };
-    std::unique_lock lock(mutex);
-    assert(cv.wait_for(lock, std::chrono::seconds(5),
-                       [&] { return mergedEvent() != nullptr; }));
-    const auto* merged = mergedEvent();
-    assert(merged->succeeded && merged->entries.size() == 1);
-    assert(merged->entries.front().contentText == L"carried content");
-    assert(!merged->entries.front().contentUnchanged);
+    {
+      std::unique_lock lock(mutex);
+      assert(cv.wait_for(lock, std::chrono::seconds(5),
+                         [&] { return mergedEvent() != nullptr; }));
+      const auto* merged = mergedEvent();
+      assert(merged->succeeded && merged->entries.size() == 1);
+      // Decoded contentText is released right after SQLite persistence so
+      // FileIndexMerged never ships hundreds of MB of text to the UI thread.
+      assert(merged->entries.front().contentText.empty());
+      assert(!merged->entries.front().contentUnchanged);
+      assert(merged->entries.front().contentState ==
+             static_cast<int>(feathercast::file_content::State::Indexed));
+      assert(merged->entries.front().contentBytes == 15);
+    }
+    sqlite3* verifyDb = nullptr;
+    assert(sqlite3_open16((root / L"feathercast.db").c_str(), &verifyDb) ==
+           SQLITE_OK);
+    sqlite3_stmt* verifyStmt = nullptr;
+    assert(sqlite3_prepare_v2(
+               verifyDb,
+               "SELECT COUNT(*) FROM file_content_fts "
+               "WHERE file_content_fts MATCH 'carried';",
+               -1, &verifyStmt, nullptr) == SQLITE_OK);
+    assert(sqlite3_step(verifyStmt) == SQLITE_ROW);
+    assert(sqlite3_column_int(verifyStmt, 0) == 1);
+    sqlite3_finalize(verifyStmt);
+    sqlite3_close(verifyDb);
   }
 
   service.Stop(true);
@@ -346,6 +368,144 @@ int main() {
     assert(!std::filesystem::exists(blocked.wstring() + L".tmp"));
     assert(ReplaceFileDurably(root / L"no-such-dir" / L"file", "x") ==
            ReplaceStatus::CreateFailed);
+  }
+
+  {
+    // Single-DPAPI clipboard storage omits redundant preview encryption when
+    // preview matches DeriveClipboardPreview(text), while staying backwards
+    // compatible with rows that store an encrypted custom preview.
+    const auto clipDb = root / L"single-dpapi-clip.db";
+    feathercast::storage::Storage storage;
+    assert(storage.Open(clipDb));
+    const std::wstring multiLine = L"  line one\r\nline two\tline three  ";
+    const std::wstring derived =
+        feathercast::storage::Storage::DeriveClipboardPreview(multiLine);
+    assert(derived == L"line one  line two line three");
+    assert(storage.AddClipboardEntry(multiLine, derived, 100, 10));
+    assert(storage.AddClipboardEntry(L"legacy body", L"custom legacy preview",
+                                     101, 10));
+    const auto loadedClips = storage.LoadClipboardHistory(10);
+    assert(loadedClips.size() == 2);
+    assert(loadedClips[0].text == L"legacy body" &&
+           loadedClips[0].preview == L"custom legacy preview");
+    assert(loadedClips[1].text == multiLine &&
+           loadedClips[1].preview == derived);
+    storage.Close();
+
+    sqlite3* rawDb = nullptr;
+    assert(sqlite3_open16(clipDb.c_str(), &rawDb) == SQLITE_OK);
+    sqlite3_stmt* stmt = nullptr;
+    assert(sqlite3_prepare_v2(
+               rawDb,
+               "SELECT preview FROM clipboard_history ORDER BY captured_at ASC;",
+               -1, &stmt, nullptr) == SQLITE_OK);
+    assert(sqlite3_step(stmt) == SQLITE_ROW);
+    assert(sqlite3_column_bytes(stmt, 0) == 0);
+    assert(sqlite3_step(stmt) == SQLITE_ROW);
+    assert(sqlite3_column_bytes(stmt, 0) > 0);
+    sqlite3_finalize(stmt);
+    sqlite3_close(rawDb);
+  }
+
+  {
+    // UpdateFileIndex honours cancellation via stop_token and rolls back
+    // cleanly without losing previously persisted rows.
+    const auto cancelDb = root / L"cancel-index.db";
+    feathercast::storage::Storage storage;
+    assert(storage.Open(cancelDb));
+    feathercast::storage::FileIndexEntry existing;
+    existing.path = L"C:\\Keep\\existing.txt";
+    existing.name = L"existing.txt";
+    existing.root = L"C:\\Keep";
+    existing.indexedAt = 10;
+    assert(storage.UpdateFileIndex({existing}));
+
+    std::stop_source cancelled;
+    cancelled.request_stop();
+    feathercast::storage::FileIndexEntry replacement = existing;
+    replacement.path = L"C:\\Keep\\new.txt";
+    replacement.name = L"new.txt";
+    replacement.indexedAt = 20;
+    assert(!storage.UpdateFileIndex({replacement}, {}, cancelled.get_token()));
+    assert(storage.LastError().code == SQLITE_INTERRUPT);
+    const auto afterCancel = storage.LoadFileIndex(10);
+    assert(afterCancel.size() == 1 &&
+           afterCancel.front().path == existing.path);
+    storage.Close();
+  }
+
+  {
+    // Startup skips opening/creating SQLite when both files and clipboard are
+    // disabled, and PersistenceService closes SQLite on idle then reopens
+    // lazily without re-running quick_check.
+    const auto lazyRoot = root / L"lazy-idle";
+    const auto lazyDb = lazyRoot / L"feathercast.db";
+    std::mutex lazyMutex;
+    std::condition_variable lazyCv;
+    int timerEvents = 0;
+    int storedEvents = 0;
+    int loadedEvents = 0;
+    std::vector<feathercast::storage::ClipboardEntry> loadedHistory;
+    persistence::PersistenceService lazyService(
+        lazyRoot / L"settings.json", lazyDb, [&](persistence::Event event) {
+          {
+            std::lock_guard lock(lazyMutex);
+            if (std::holds_alternative<persistence::TimersLoaded>(event)) {
+              ++timerEvents;
+            } else if (std::holds_alternative<persistence::ClipboardStored>(
+                           event)) {
+              ++storedEvents;
+            } else if (auto* clip =
+                           std::get_if<persistence::ClipboardLoaded>(&event)) {
+              ++loadedEvents;
+              loadedHistory = clip->entries;
+            }
+          }
+          lazyCv.notify_all();
+        });
+    const auto startupState =
+        lazyService.LoadStorageForStartup(100, 50, false, 0, false);
+    assert(startupState.opened);
+    assert(!lazyService.IsStorageOpen());
+    assert(!std::filesystem::exists(lazyDb));
+
+    lazyService.Start(std::chrono::milliseconds(60));
+    assert(lazyService.LoadTimers());
+    {
+      std::unique_lock lock(lazyMutex);
+      assert(lazyCv.wait_for(lock, std::chrono::seconds(3),
+                             [&] { return timerEvents == 1; }));
+    }
+    assert(!lazyService.IsStorageOpen());
+    assert(!std::filesystem::exists(lazyDb));
+
+    assert(lazyService.StoreClipboard(L"idle reopen item", L"idle reopen item",
+                                      500, 20));
+    {
+      std::unique_lock lock(lazyMutex);
+      assert(lazyCv.wait_for(lock, std::chrono::seconds(3),
+                             [&] { return storedEvents == 1; }));
+    }
+    // Wait for the short idle timeout to close the SQLite connection.
+    const auto closeDeadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (lazyService.IsStorageOpen() &&
+           std::chrono::steady_clock::now() < closeDeadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    assert(!lazyService.IsStorageOpen());
+
+    // Subsequent read reopens lazily and returns persisted data.
+    assert(lazyService.LoadClipboard(20));
+    {
+      std::unique_lock lock(lazyMutex);
+      assert(lazyCv.wait_for(lock, std::chrono::seconds(3),
+                             [&] { return loadedEvents == 1; }));
+      assert(loadedHistory.size() == 1 &&
+             loadedHistory.front().text == L"idle reopen item");
+    }
+    lazyService.Stop(true);
+    assert(!lazyService.IsStorageOpen());
   }
 
   std::filesystem::remove_all(root, ec);

@@ -8,11 +8,14 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace feathercast::json {
@@ -22,19 +25,176 @@ struct Member;
 struct Value {
   enum class Type { Null, Bool, Number, String, Array, Object };
   Type type = Type::Null;
-  bool boolean = false;
-  double number = 0;
-  std::string str;
-  std::vector<Value> array;
-  std::vector<Member> object;
+  union {
+    bool boolean;
+    double number;
+    std::string str;
+    std::vector<Value> array;
+    std::vector<Member> object;
+  };
+
+  Value() noexcept : type(Type::Null), boolean(false) {}
+  Value(const Value& other);
+  Value(Value&& other) noexcept;
+  Value& operator=(const Value& other);
+  Value& operator=(Value&& other) noexcept;
+  ~Value();
+
+  void Reset() noexcept;
+  void SetNull() noexcept { Reset(); }
+  void SetBool(bool value) noexcept {
+    Reset();
+    boolean = value;
+    type = Type::Bool;
+  }
+  void SetNumber(double value) noexcept {
+    Reset();
+    number = value;
+    type = Type::Number;
+  }
+  std::string& EmplaceString();
+  std::vector<Value>& EmplaceArray();
+  std::vector<Member>& EmplaceObject();
 
   const Value* Find(std::string_view key) const;
+
+ private:
+  void CopyFrom(const Value& other);
+  void MoveFrom(Value&& other) noexcept;
 };
 
 struct Member {
   std::string key;
   Value value;
 };
+
+static_assert(sizeof(Value) <= sizeof(std::string) + 8,
+              "json::Value must remain compact");
+
+inline void Value::Reset() noexcept {
+  switch (type) {
+    case Type::String:
+      std::destroy_at(&str);
+      break;
+    case Type::Array:
+      std::destroy_at(&array);
+      break;
+    case Type::Object:
+      std::destroy_at(&object);
+      break;
+    case Type::Null:
+    case Type::Bool:
+    case Type::Number:
+      break;
+  }
+  type = Type::Null;
+  boolean = false;
+}
+
+inline void Value::CopyFrom(const Value& other) {
+  switch (other.type) {
+    case Type::Null:
+      type = Type::Null;
+      boolean = false;
+      break;
+    case Type::Bool:
+      boolean = other.boolean;
+      type = Type::Bool;
+      break;
+    case Type::Number:
+      number = other.number;
+      type = Type::Number;
+      break;
+    case Type::String:
+      std::construct_at(&str, other.str);
+      type = Type::String;
+      break;
+    case Type::Array:
+      std::construct_at(&array, other.array);
+      type = Type::Array;
+      break;
+    case Type::Object:
+      std::construct_at(&object, other.object);
+      type = Type::Object;
+      break;
+  }
+}
+
+inline void Value::MoveFrom(Value&& other) noexcept {
+  switch (other.type) {
+    case Type::Null:
+      type = Type::Null;
+      boolean = false;
+      break;
+    case Type::Bool:
+      boolean = other.boolean;
+      type = Type::Bool;
+      break;
+    case Type::Number:
+      number = other.number;
+      type = Type::Number;
+      break;
+    case Type::String:
+      std::construct_at(&str, std::move(other.str));
+      type = Type::String;
+      break;
+    case Type::Array:
+      std::construct_at(&array, std::move(other.array));
+      type = Type::Array;
+      break;
+    case Type::Object:
+      std::construct_at(&object, std::move(other.object));
+      type = Type::Object;
+      break;
+  }
+}
+
+inline Value::Value(const Value& other) : type(Type::Null), boolean(false) {
+  CopyFrom(other);
+}
+
+inline Value::Value(Value&& other) noexcept : type(Type::Null), boolean(false) {
+  MoveFrom(std::move(other));
+}
+
+inline Value& Value::operator=(const Value& other) {
+  if (this != &other) {
+    Reset();
+    CopyFrom(other);
+  }
+  return *this;
+}
+
+inline Value& Value::operator=(Value&& other) noexcept {
+  if (this != &other) {
+    Reset();
+    MoveFrom(std::move(other));
+  }
+  return *this;
+}
+
+inline Value::~Value() { Reset(); }
+
+inline std::string& Value::EmplaceString() {
+  Reset();
+  std::construct_at(&str);
+  type = Type::String;
+  return str;
+}
+
+inline std::vector<Value>& Value::EmplaceArray() {
+  Reset();
+  std::construct_at(&array);
+  type = Type::Array;
+  return array;
+}
+
+inline std::vector<Member>& Value::EmplaceObject() {
+  Reset();
+  std::construct_at(&object);
+  type = Type::Object;
+  return object;
+}
 
 inline const Value* Value::Find(std::string_view key) const {
   if (type != Type::Object) return nullptr;
@@ -98,28 +258,36 @@ struct Parser {
     return true;
   }
 
-  bool ParseString(std::string& out) {
+  bool ScanString(std::string* out) {
     if (pos >= text.size() || text[pos] != '"') return false;
     ++pos;
+    size_t spanStart = pos;
+    auto flushSpan = [&] {
+      if (out && pos > spanStart) {
+        out->append(text.data() + spanStart, pos - spanStart);
+      }
+    };
     while (pos < text.size()) {
-      const char ch = text[pos];
+      const unsigned char ch = static_cast<unsigned char>(text[pos]);
       if (ch == '"') {
+        flushSpan();
         ++pos;
         return true;
       }
       if (ch == '\\') {
+        flushSpan();
         ++pos;
         if (pos >= text.size()) return false;
         const char esc = text[pos++];
         switch (esc) {
-          case '"': out.push_back('"'); break;
-          case '\\': out.push_back('\\'); break;
-          case '/': out.push_back('/'); break;
-          case 'b': out.push_back('\b'); break;
-          case 'f': out.push_back('\f'); break;
-          case 'n': out.push_back('\n'); break;
-          case 'r': out.push_back('\r'); break;
-          case 't': out.push_back('\t'); break;
+          case '"': if (out) out->push_back('"'); break;
+          case '\\': if (out) out->push_back('\\'); break;
+          case '/': if (out) out->push_back('/'); break;
+          case 'b': if (out) out->push_back('\b'); break;
+          case 'f': if (out) out->push_back('\f'); break;
+          case 'n': if (out) out->push_back('\n'); break;
+          case 'r': if (out) out->push_back('\r'); break;
+          case 't': if (out) out->push_back('\t'); break;
           case 'u': {
             uint32_t cp = 0;
             if (!ParseHex4(cp)) return false;
@@ -132,45 +300,117 @@ struct Parser {
             } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
               return false;  // lone low surrogate
             }
-            AppendUtf8(out, cp);
+            if (out) AppendUtf8(*out, cp);
             break;
           }
           default:
             return false;
         }
+        spanStart = pos;
         continue;
       }
-      if (static_cast<unsigned char>(ch) < 0x20) return false;  // raw control char
-      out.push_back(ch);
-      ++pos;
+      if (ch < 0x20) return false;  // raw control char
+      if (ch < 0x80) {
+        ++pos;
+        continue;
+      }
+      // Enforce valid UTF-8 sequences (RFC 8259 Section 8.1 / RFC 3629).
+      if (ch >= 0xC2 && ch <= 0xDF) {
+        if (pos + 1 >= text.size()) return false;
+        const unsigned char b1 = static_cast<unsigned char>(text[pos + 1]);
+        if ((b1 & 0xC0) != 0x80) return false;
+        pos += 2;
+      } else if (ch >= 0xE0 && ch <= 0xEF) {
+        if (pos + 2 >= text.size()) return false;
+        const unsigned char b1 = static_cast<unsigned char>(text[pos + 1]);
+        const unsigned char b2 = static_cast<unsigned char>(text[pos + 2]);
+        if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) return false;
+        if (ch == 0xE0 && b1 < 0xA0) return false;  // overlong
+        if (ch == 0xED && b1 > 0x9F) return false;  // UTF-16 surrogate
+        pos += 3;
+      } else if (ch >= 0xF0 && ch <= 0xF4) {
+        if (pos + 3 >= text.size()) return false;
+        const unsigned char b1 = static_cast<unsigned char>(text[pos + 1]);
+        const unsigned char b2 = static_cast<unsigned char>(text[pos + 2]);
+        const unsigned char b3 = static_cast<unsigned char>(text[pos + 3]);
+        if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) return false;
+        if (ch == 0xF0 && b1 < 0x90) return false;  // overlong
+        if (ch == 0xF4 && b1 > 0x8F) return false;  // > U+10FFFF
+        pos += 4;
+      } else {
+        return false;
+      }
     }
     return false;  // unterminated
   }
 
-  bool ParseNumber(Value& out) {
-    size_t end = pos;
-    if (end < text.size() && text[end] == '-') ++end;
-    while (end < text.size()) {
-      const char ch = text[end];
-      if ((ch >= '0' && ch <= '9') || ch == '.' || ch == 'e' || ch == 'E' || ch == '+' || ch == '-') ++end;
-      else break;
+  bool ParseString(std::string& out) { return ScanString(&out); }
+
+  // Strict RFC 8259 Section 6 number grammar:
+  //   -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
+  bool ScanNumber(double* outValue) {
+    size_t p = pos;
+    if (p < text.size() && text[p] == '-') ++p;
+    if (p >= text.size()) return false;
+    if (text[p] == '0') {
+      ++p;
+      if (p < text.size() && text[p] >= '0' && text[p] <= '9') {
+        pos = p;
+        return false;
+      }
+    } else if (text[p] >= '1' && text[p] <= '9') {
+      ++p;
+      while (p < text.size() && text[p] >= '0' && text[p] <= '9') ++p;
+    } else {
+      return false;
+    }
+    if (p < text.size() && text[p] == '.') {
+      ++p;
+      if (p >= text.size() || text[p] < '0' || text[p] > '9') {
+        pos = p;
+        return false;
+      }
+      while (p < text.size() && text[p] >= '0' && text[p] <= '9') ++p;
+    }
+    if (p < text.size() && (text[p] == 'e' || text[p] == 'E')) {
+      ++p;
+      if (p < text.size() && (text[p] == '+' || text[p] == '-')) ++p;
+      if (p >= text.size() || text[p] < '0' || text[p] > '9') {
+        pos = p;
+        return false;
+      }
+      while (p < text.size() && text[p] >= '0' && text[p] <= '9') ++p;
     }
     double parsed = 0;
-    const auto result = std::from_chars(text.data() + pos, text.data() + end, parsed);
-    if (result.ptr == text.data() + pos) return false;
+    const auto result = std::from_chars(text.data() + pos, text.data() + p, parsed);
+    if (result.ptr != text.data() + p) return false;
     if (result.ec == std::errc::result_out_of_range) {
       // Too small to represent ("1e-400") reads as zero. Too large ("1e400")
       // has no finite value, so the document is rejected rather than handing
       // infinity to callers that cast numbers to integers.
-      const std::string literal(text.data() + pos, result.ptr);
-      parsed = std::strtod(literal.c_str(), nullptr);
+      char stackBuf[128];
+      const size_t len = p - pos;
+      if (len < sizeof(stackBuf)) {
+        std::memcpy(stackBuf, text.data() + pos, len);
+        stackBuf[len] = '\0';
+        parsed = std::strtod(stackBuf, nullptr);
+      } else {
+        const std::string literal(text.data() + pos, len);
+        parsed = std::strtod(literal.c_str(), nullptr);
+      }
       if (!std::isfinite(parsed)) return false;
     } else if (result.ec != std::errc{}) {
       return false;
     }
-    pos = static_cast<size_t>(result.ptr - text.data());
-    out.type = Value::Type::Number;
-    out.number = parsed;
+    pos = p;
+    if (outValue) *outValue = parsed;
+    return true;
+  }
+
+  bool ParseNumber(Value& out) {
+    double parsed = 0.0;
+    if (!ScanNumber(&parsed)) return false;
+    out.SetNumber(parsed);
     return true;
   }
 
@@ -181,32 +421,105 @@ struct Parser {
     bool ok = false;
     const char ch = text[pos];
     if (ch == '"') {
-      out.type = Value::Type::String;
-      ok = ParseString(out.str);
+      ok = ParseString(out.EmplaceString());
     } else if (ch == '{') {
       ++pos;
-      out.type = Value::Type::Object;
-      ok = ParseMembers(out.object);
+      ok = ParseMembers(out.EmplaceObject());
     } else if (ch == '[') {
       ++pos;
-      out.type = Value::Type::Array;
-      ok = ParseElements(out.array);
+      ok = ParseElements(out.EmplaceArray());
     } else if (ch == 't') {
-      out.type = Value::Type::Bool;
-      out.boolean = true;
+      out.SetBool(true);
       ok = Literal("true");
     } else if (ch == 'f') {
-      out.type = Value::Type::Bool;
-      out.boolean = false;
+      out.SetBool(false);
       ok = Literal("false");
     } else if (ch == 'n') {
-      out.type = Value::Type::Null;
+      out.SetNull();
       ok = Literal("null");
     } else {
       ok = ParseNumber(out);
     }
     --depth;
     return ok;
+  }
+
+  bool ValidateValue() {
+    if (++depth > kMaxDepth) return false;
+    SkipWs();
+    if (pos >= text.size()) return false;
+    bool ok = false;
+    const char ch = text[pos];
+    if (ch == '"') {
+      ok = ScanString(nullptr);
+    } else if (ch == '{') {
+      ++pos;
+      ok = ValidateMembers();
+    } else if (ch == '[') {
+      ++pos;
+      ok = ValidateElements();
+    } else if (ch == 't') {
+      ok = Literal("true");
+    } else if (ch == 'f') {
+      ok = Literal("false");
+    } else if (ch == 'n') {
+      ok = Literal("null");
+    } else {
+      ok = ScanNumber(nullptr);
+    }
+    --depth;
+    return ok;
+  }
+
+  bool ValidateMembers() {
+    SkipWs();
+    if (pos < text.size() && text[pos] == '}') {
+      ++pos;
+      return true;
+    }
+    while (pos < text.size()) {
+      SkipWs();
+      if (!ScanString(nullptr)) return false;
+      SkipWs();
+      if (pos >= text.size() || text[pos] != ':') return false;
+      ++pos;
+      if (!ValidateValue()) return false;
+      SkipWs();
+      if (pos >= text.size()) return false;
+      if (text[pos] == ',') {
+        ++pos;
+        continue;
+      }
+      if (text[pos] == '}') {
+        ++pos;
+        return true;
+      }
+      return false;
+    }
+    return false;
+  }
+
+  bool ValidateElements() {
+    SkipWs();
+    if (pos < text.size() && text[pos] == ']') {
+      ++pos;
+      return true;
+    }
+    while (pos < text.size()) {
+      if (!ValidateValue()) return false;
+      SkipWs();
+      if (pos >= text.size()) return false;
+      if (text[pos] == ',') {
+        ++pos;
+        continue;
+      }
+      if (text[pos] == ']') {
+        ++pos;
+        return true;
+      }
+      return false;
+    }
+    return false;
   }
 
   bool ParseMembers(std::vector<Member>& out) {
@@ -278,6 +591,17 @@ inline std::optional<Integer> ToInteger(double number) {
   const double limit = -static_cast<double>(std::numeric_limits<Integer>::min());
   if (number < -limit || number >= limit) return std::nullopt;
   return static_cast<Integer>(number);
+}
+
+inline bool Validate(std::string_view text, size_t* errorOffset = nullptr) {
+  detail::Parser parser{text};
+  bool valid = parser.ValidateValue();
+  if (valid) {
+    parser.SkipWs();
+    valid = parser.pos == text.size();
+  }
+  if (!valid && errorOffset) *errorOffset = parser.pos;
+  return valid;
 }
 
 inline std::optional<Value> Parse(std::string_view text) {

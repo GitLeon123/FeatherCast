@@ -35,6 +35,7 @@ object Crypto {
         hkdf(ikm, salt, info.utf8(), length)
 
     fun hkdf(ikm: ByteArray, salt: ByteArray, info: ByteArray, length: Int): ByteArray {
+        require(length in 0..(255 * 32)) { "HKDF length out of range" }
         val prk = hmacSha256(if (salt.isEmpty()) ByteArray(32) else salt, ikm)
         val out = ByteArray(length)
         var previous = ByteArray(0)
@@ -63,6 +64,25 @@ object Crypto {
         try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, nonce))
+            cipher.doFinal(sealed)
+        } catch (_: Exception) {
+            null
+        }
+}
+
+/** Reusable AES-256-GCM cipher for one direction of a session. Not thread-safe. */
+class AesGcmCipher(key: ByteArray) {
+    private val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+    private val keySpec = SecretKeySpec(key, "AES")
+
+    fun encrypt(nonce: ByteArray, plaintext: ByteArray): ByteArray {
+        cipher.init(Cipher.ENCRYPT_MODE, keySpec, GCMParameterSpec(128, nonce))
+        return cipher.doFinal(plaintext)
+    }
+
+    fun decrypt(nonce: ByteArray, sealed: ByteArray): ByteArray? =
+        try {
+            cipher.init(Cipher.DECRYPT_MODE, keySpec, GCMParameterSpec(128, nonce))
             cipher.doFinal(sealed)
         } catch (_: Exception) {
             null
