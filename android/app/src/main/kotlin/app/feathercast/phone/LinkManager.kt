@@ -425,30 +425,32 @@ class LinkManager(private val context: Context, private val store: LinkStore) {
         return hasLocalTetherInterface()
     }
 
-    private fun hasLocalTetherInterface(): Boolean = try {
-        val interfaces = NetworkInterface.getNetworkInterfaces() ?: return false
-        while (interfaces.hasMoreElements()) {
-            val iface = interfaces.nextElement()
-            if (!iface.isUp || iface.isLoopback) continue
-            val name = iface.name.orEmpty().lowercase(Locale.ROOT)
-            val isLocalTether = name.startsWith("wlan") || name.startsWith("ap") ||
-                name.startsWith("swlan") || name.startsWith("softap") ||
-                name.startsWith("rndis") || name.startsWith("usb") ||
-                name.startsWith("ncm") || name.startsWith("eth") ||
-                name.startsWith("bt-pan") || name.startsWith("bnep")
-            if (!isLocalTether) continue
-            val addresses = iface.inetAddresses
-            while (addresses.hasMoreElements()) {
-                val addr = addresses.nextElement()
-                if (addr is Inet4Address && !addr.isLoopbackAddress &&
-                    (addr.isSiteLocalAddress || addr.isLinkLocalAddress)) {
-                    return true
+    private fun hasLocalTetherInterface(): Boolean {
+        return try {
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return false
+            while (interfaces.hasMoreElements()) {
+                val iface = interfaces.nextElement()
+                if (!iface.isUp || iface.isLoopback) continue
+                val name = iface.name.orEmpty().lowercase(Locale.ROOT)
+                val isLocalTether = name.startsWith("wlan") || name.startsWith("ap") ||
+                    name.startsWith("swlan") || name.startsWith("softap") ||
+                    name.startsWith("rndis") || name.startsWith("usb") ||
+                    name.startsWith("ncm") || name.startsWith("eth") ||
+                    name.startsWith("bt-pan") || name.startsWith("bnep")
+                if (!isLocalTether) continue
+                val addresses = iface.inetAddresses
+                while (addresses.hasMoreElements()) {
+                    val addr = addresses.nextElement()
+                    if (addr is Inet4Address && !addr.isLoopbackAddress &&
+                        (addr.isSiteLocalAddress || addr.isLinkLocalAddress)) {
+                        return true
+                    }
                 }
             }
+            false
+        } catch (_: Exception) {
+            false
         }
-        false
-    } catch (_: Exception) {
-        false
     }
 
     private suspend fun runLoop() {

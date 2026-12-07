@@ -174,7 +174,7 @@ class SmsSentReceiver : BroadcastReceiver() {
         val ok = resultCode == Activity.RESULT_OK
         val now = SystemClock.elapsedRealtime()
         pending.entries.removeIf { now - it.value.createdAt > PENDING_TTL_MS }
-        if (pending.size >= MAX_PENDING && ref !in pending) pending.clear()
+        if (pending.size >= MAX_PENDING && !pending.containsKey(ref)) pending.clear()
         val progress = pending.merge(ref, Progress(1, ok, now)) { a, b ->
             Progress(a.done + b.done, a.ok && b.ok, a.createdAt)
         } ?: return
