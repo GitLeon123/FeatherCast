@@ -324,6 +324,20 @@ int main() {
     const auto energy = TryConvert(L"1 kwh to j");
     assert(energy && std::fabs(energy->value - 3600000.0) < 0.001);
 
+    // Plural and British spellings convert like their singular forms.
+    const auto kilometres = TryConvert(L"10 kilometres to miles");
+    assert(kilometres && std::fabs(kilometres->value - 6.21371) < 0.001);
+    const auto centimetres = TryConvert(L"250 centimetres to metres");
+    assert(centimetres && std::fabs(centimetres->value - 2.5) < 0.001);
+    const auto millimetres = TryConvert(L"5 millimetres to cm");
+    assert(millimetres && std::fabs(millimetres->value - 0.5) < 0.001);
+    const auto millilitres = TryConvert(L"500 millilitres to litres");
+    assert(millilitres && std::fabs(millilitres->value - 0.5) < 0.001);
+    const auto tons = TryConvert(L"2 tons to kg");
+    assert(tons && std::fabs(tons->value - 2000.0) < 0.001);
+    const auto tebibytes = TryConvert(L"1 tib to gib");
+    assert(tebibytes && std::fabs(tebibytes->value - 1024.0) < 0.001);
+
     // Cross-category and non-conversions are rejected so the calculator wins.
     assert(!TryConvert(L"10 km to kg"));
     assert(!TryConvert(L"2+3"));
@@ -920,11 +934,15 @@ int main() {
     assert(program->input == L"notepad.exe");
 
     // Launchable files that are not TLDs run as commands instead of becoming URLs.
-    for (const wchar_t* name : {L">setup.msi", L">regedit.lnk", L">script.js", L">tweak.reg"}) {
+    for (const wchar_t* name : {L">setup.msi", L">Setup.MSI", L"> services.msc",
+                                L">appwiz.cpl", L">regedit.lnk", L">script.js",
+                                L">tweak.reg"}) {
       const auto launchable = feathercast::run_command::Classify(name);
       assert(launchable);
       assert(launchable->kind == feathercast::run_command::Kind::ShellCommand);
     }
+    const auto dotCom = feathercast::run_command::Classify(L">example.com");
+    assert(dotCom && dotCom->kind == feathercast::run_command::Kind::OpenTarget);
   }
 
   {

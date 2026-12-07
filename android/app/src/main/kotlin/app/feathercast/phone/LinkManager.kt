@@ -763,7 +763,9 @@ class LinkManager(private val context: Context, private val store: LinkStore) {
     }
 
     private fun onPcHistory(history: List<Pair<String, Long>>) {
-        val items = history.map { (text, time) -> PcClip(text, time) }
+        // The PC shortens long entries, so two of them can arrive with the same text;
+        // the list shows each text once, as it does for single updates.
+        val items = history.map { (text, time) -> PcClip(text, time) }.distinctBy { it.text }
         _state.update { it.copy(pcClipboard = items.take(MAX_CLIPS)) }
     }
 

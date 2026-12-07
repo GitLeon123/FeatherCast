@@ -355,12 +355,15 @@ std::optional<std::string> HttpsGet(const std::wstring& host,
   AsyncHttpsRequest request(host, INTERNET_DEFAULT_HTTPS_PORT, path,
                             kRequestTimeouts);
   if (!request.IsOpen()) return std::nullopt;
-  static constexpr wchar_t kGitHubHeaders[] =
-      L"Accept: application/vnd.github+json\r\n"
-      L"X-GitHub-Api-Version: 2022-11-28";
-  WinHttpAddRequestHeaders(
-      request.Handle(), kGitHubHeaders, static_cast<DWORD>(-1),
-      WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+  // Only GitHub gets the GitHub API headers; the currency rate host does not.
+  if (host == L"api.github.com") {
+    static constexpr wchar_t kGitHubHeaders[] =
+        L"Accept: application/vnd.github+json\r\n"
+        L"X-GitHub-Api-Version: 2022-11-28";
+    WinHttpAddRequestHeaders(
+        request.Handle(), kGitHubHeaders, static_cast<DWORD>(-1),
+        WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+  }
   return ReadBody(request, 2 * 1024 * 1024, stopToken);
 }
 

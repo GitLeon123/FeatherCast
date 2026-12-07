@@ -34,7 +34,8 @@ struct Callbacks {
   std::function<std::string()> createPairingUri;
   std::function<std::string()> apkUrl;
   std::function<void(const std::string&)> copyToPc;
-  std::function<void()> sendPcClipboard;
+  // False when the PC clipboard holds no text or it could not be sent.
+  std::function<bool()> sendPcClipboard;
   std::function<void()> requestPhotos;
   std::function<void(const std::string&)> requestPhoto;
   std::function<void(const std::string&)> dismissNotification;

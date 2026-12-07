@@ -4999,7 +4999,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     using feathercast::screenshot::Phase;
     if (event.kind == CaptureEventKind::Started) {
       if (screenshotEditor_.phase == Phase::Preparing) {
-        screenshotStatus_ = L"Preparing screenshot\u2026";
+        screenshotStatus_ = L"Preparing screenshot...";
         RepaintWindow(captureSelectorHwnd_);
       }
       return;
@@ -5373,7 +5373,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     screenshotDraft_.reset();
     screenshotDraftBitmap_.Reset();
     InvalidateScreenshotPreviewCache();
-    screenshotStatus_ = L"Preparing screenshot\u2026";
+    screenshotStatus_ = L"Preparing screenshot...";
     screenshotEditor_.fontFamily = theme_.fontFamily;
     screenshotColorAction_ = ScreenshotToolbarAction::ColorAccent;
     screenshotEditor_.color =
@@ -13301,8 +13301,9 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     phoneStore_.SetFileDownloading(remotePath, true);
     if (open) phoneFileOpens_.insert(remotePath);
     else phoneFileOpens_.erase(remotePath);
-    if (visible_) SetOverlayStatus(StatusSeverity::Progress, L"Downloading file...");
+    // RequestSearch clears the status, so the progress note is set after it.
     RequestSearch();
+    if (visible_) SetOverlayStatus(StatusSeverity::Progress, L"Downloading file...");
   }
 
   void OpenSmsThread(const std::string& thread, const std::string& address,
@@ -13420,7 +13421,9 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     pendingPhoneSends_.insert(pendingPhoneSends_.end(), paths.begin(), paths.end());
     if (!phoneService_.Connected()) {
       ShowTrayNotification(L"FeatherCast Phone",
-                           L"The file will be sent when your phone connects.");
+                           pendingPhoneSends_.size() == 1
+                               ? L"The file will be sent when your phone connects."
+                               : L"The files will be sent when your phone connects.");
       return;
     }
     SendPendingPhoneFiles();
@@ -13538,8 +13541,9 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     } else {
       phonePhotoSaveOnly_.insert(photoId);
     }
-    SetOverlayStatus(StatusSeverity::Progress, L"Downloading photo...");
+    // RequestSearch clears the status, so the progress note is set after it.
     RequestSearch();
+    SetOverlayStatus(StatusSeverity::Progress, L"Downloading photo...");
   }
 
   void DismissPhoneNotification(const std::wstring& key) {
@@ -19792,7 +19796,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       return;
     }
 
-    if (vk == 'K' && ModifierPressed(VK_CONTROL)) {
+    if (control && vk == 'K') {
       OpenSelectedResultActions();
       return;
     }
@@ -21885,25 +21889,13 @@ class FeatherCastApp : public feathercast::accessibility::Model {
         ClearFileIndexData();
         break;
       case HitType::OpenLocalDataFolder:
-        launchExecutor_.Submit([path = LocalDataPath()](std::stop_token) {
-          const bool comReady = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE));
-          ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr,
-                        SW_SHOWNORMAL);
-          if (comReady) CoUninitialize();
-        });
+        OpenPathInShell(LocalDataPath());
         break;
       case HitType::ReloadExtensions:
         StartExtensionReload();
         break;
       case HitType::OpenPluginsFolder:
-        launchExecutor_.Submit([path = UserDataPath() / L"plugins"](std::stop_token) {
-          std::error_code ec;
-          std::filesystem::create_directories(path, ec);
-          const bool comReady = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE));
-          ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr,
-                        SW_SHOWNORMAL);
-          if (comReady) CoUninitialize();
-        });
+        OpenPathInShell(UserDataPath() / L"plugins", true);
         break;
       case HitType::ClearRecents:
         settings_.recentApps.clear();
@@ -22488,6 +22480,40 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     }
   }
 
+  // Opens a path or URL with its default app on the launch worker. A failure
+  // is reported like any other failed launch, naming `label`.
+  void OpenInShell(std::wstring target, std::wstring label,
+                   bool createDirectory = false) {
+    const bool queued = launchExecutor_.Submit(
+        [this, target = std::move(target), label = std::move(label),
+         createDirectory](std::stop_token stopToken) {
+          if (stopToken.stop_requested()) return;
+          if (createDirectory) {
+            std::error_code ec;
+            std::filesystem::create_directories(target, ec);
+          }
+          const bool comReady = SUCCEEDED(CoInitializeEx(
+              nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE));
+          const auto result = reinterpret_cast<INT_PTR>(ShellExecuteW(
+              nullptr, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
+          if (comReady) CoUninitialize();
+          if (result <= 32 && !stopToken.stop_requested()) {
+            NotifyLaunchCompleted(L"", label, false);
+          }
+        });
+    if (!queued) {
+      ShowTrayNotification(L"FeatherCast Launch Failed",
+                           L"The background launch worker is unavailable.",
+                           TraySeverity::Error);
+    }
+  }
+
+  // Opens one of FeatherCast's own folders or files.
+  void OpenPathInShell(const std::filesystem::path& path,
+                       bool createDirectory = false) {
+    OpenInShell(path.wstring(), path.filename().wstring(), createDirectory);
+  }
+
   void QueueStorageClear(StorageOperationKind kind) {
     if (pendingStorageOperation_) return;
     pendingStorageOperation_ = kind;
@@ -22684,29 +22710,52 @@ class FeatherCastApp : public feathercast::accessibility::Model {
 
   void PerformConfirmedSystemAction(CommandKind command) {
     HideOverlay(OverlayCloseReason::Action);
+    // The launcher is already hidden, so a refused request is reported from
+    // the tray instead of leaving the user waiting for nothing.
+    const auto failed = [this](const wchar_t* message,
+                               TraySeverity severity = TraySeverity::Error) {
+      ShowTrayNotification(L"FeatherCast", message, severity);
+    };
     switch (command) {
       case CommandKind::SleepPC:
-        SetSuspendState(FALSE, FALSE, FALSE);
+        if (!SetSuspendState(FALSE, FALSE, FALSE)) {
+          failed(L"Windows could not put this PC to sleep.");
+        }
         return;
       case CommandKind::Hibernate:
-        SetSuspendState(TRUE, FALSE, FALSE);
+        if (!SetSuspendState(TRUE, FALSE, FALSE)) {
+          failed(L"Windows could not hibernate this PC.");
+        }
         return;
       case CommandKind::ShutDown:
-        if (EnableShutdownPrivilege()) {
-          ExitWindowsEx(EWX_SHUTDOWN | EWX_FORCEIFHUNG,
-                        SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED);
+        if (!EnableShutdownPrivilege() ||
+            !ExitWindowsEx(EWX_SHUTDOWN | EWX_FORCEIFHUNG,
+                           SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED)) {
+          failed(L"Windows did not accept the shut down request.");
         }
         return;
       case CommandKind::RestartPC:
-        if (EnableShutdownPrivilege()) {
-          ExitWindowsEx(EWX_REBOOT | EWX_FORCEIFHUNG,
-                        SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED);
+        if (!EnableShutdownPrivilege() ||
+            !ExitWindowsEx(EWX_REBOOT | EWX_FORCEIFHUNG,
+                           SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED)) {
+          failed(L"Windows did not accept the restart request.");
         }
         return;
-      case CommandKind::EmptyRecycleBin:
-        SHEmptyRecycleBinW(nullptr, nullptr,
-                           SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND);
+      case CommandKind::EmptyRecycleBin: {
+        // Emptying an empty bin fails, which is not an error worth reporting.
+        SHQUERYRBINFO info{};
+        info.cbSize = sizeof(info);
+        if (SUCCEEDED(SHQueryRecycleBinW(nullptr, &info)) && info.i64NumItems == 0) {
+          failed(L"The Recycle Bin is already empty.", TraySeverity::Info);
+          return;
+        }
+        if (FAILED(SHEmptyRecycleBinW(nullptr, nullptr,
+                                      SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI |
+                                          SHERB_NOSOUND))) {
+          failed(L"The Recycle Bin could not be emptied.");
+        }
         return;
+      }
       default:
         return;
     }
@@ -22835,22 +22884,15 @@ class FeatherCastApp : public feathercast::accessibility::Model {
         settings_.usageStats.clear();
         PersistSettings();
         RequestSearch();
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        SetOverlayStatus(StatusSeverity::Success,
+                         L"Recents and learned ranking cleared.");
         return;
       case CommandKind::OpenDataFolder:
-        launchExecutor_.Submit([path = UserDataPath()](std::stop_token) {
-          const bool comReady = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE));
-          ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-          if (comReady) CoUninitialize();
-        });
+        OpenPathInShell(UserDataPath());
         HideOverlay(OverlayCloseReason::Action);
         return;
       case CommandKind::OpenLocalDataFolder:
-        launchExecutor_.Submit([path = LocalDataPath()](std::stop_token) {
-          const bool comReady = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE));
-          ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-          if (comReady) CoUninitialize();
-        });
+        OpenPathInShell(LocalDataPath());
         HideOverlay(OverlayCloseReason::Action);
         return;
       case CommandKind::ReloadExtensions:
@@ -22865,11 +22907,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
         return;
       case CommandKind::OpenSnippetsFile:
         EnsureSnippetsFile();
-        launchExecutor_.Submit([path = SnippetsPath()](std::stop_token) {
-          const bool comReady = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE));
-          ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-          if (comReady) CoUninitialize();
-        });
+        OpenPathInShell(SnippetsPath());
         HideOverlay(OverlayCloseReason::Action);
         return;
       case CommandKind::ReloadSnippets:
@@ -22883,11 +22921,7 @@ class FeatherCastApp : public feathercast::accessibility::Model {
               L"The default theme file could not be inspected or created.");
           return;
         }
-        launchExecutor_.Submit([path = ThemePath()](std::stop_token) {
-          const bool comReady = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE));
-          ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-          if (comReady) CoUninitialize();
-        });
+        OpenPathInShell(ThemePath());
         HideOverlay(OverlayCloseReason::Action);
         return;
       case CommandKind::ReloadTheme:
@@ -22958,23 +22992,13 @@ class FeatherCastApp : public feathercast::accessibility::Model {
         }
         return;
       case CommandKind::MediaPlayPause:
-        if (SendVirtualKeyTap(VK_MEDIA_PLAY_PAUSE)) {
-          HideOverlay(OverlayCloseReason::Action);
-        } else {
-          SetOverlayStatus(StatusSeverity::Error,
-                           L"Could not send the media command.");
-        }
-        return;
       case CommandKind::MediaNext:
-        if (SendVirtualKeyTap(VK_MEDIA_NEXT_TRACK)) {
-          HideOverlay(OverlayCloseReason::Action);
-        } else {
-          SetOverlayStatus(StatusSeverity::Error,
-                           L"Could not send the media command.");
-        }
-        return;
       case CommandKind::MediaPrevious:
-        if (SendVirtualKeyTap(VK_MEDIA_PREV_TRACK)) {
+        if (SendVirtualKeyTap(command == CommandKind::MediaPlayPause
+                                  ? VK_MEDIA_PLAY_PAUSE
+                              : command == CommandKind::MediaNext
+                                  ? VK_MEDIA_NEXT_TRACK
+                                  : VK_MEDIA_PREV_TRACK)) {
           HideOverlay(OverlayCloseReason::Action);
         } else {
           SetOverlayStatus(StatusSeverity::Error,
@@ -23296,10 +23320,13 @@ class FeatherCastApp : public feathercast::accessibility::Model {
     if (const auto* clipboard = std::get_if<ClipboardEntry>(&item.actionTarget)) {
       if (item.action == ActionKind::PinClipboard || item.action == ActionKind::UnpinClipboard) {
         const long long id = _wtoi64(clipboard->id.c_str());
-        if (!persistence_.PinClipboard(id, item.action == ActionKind::PinClipboard, ClipboardHistoryLimit())) {
+        const bool queued = persistence_.PinClipboard(
+            id, item.action == ActionKind::PinClipboard, ClipboardHistoryLimit());
+        // Leaving action mode clears the status, so report the failure after it.
+        ExitActionMode();
+        if (!queued) {
           SetOverlayStatus(StatusSeverity::Error, L"The clipboard favorite could not be saved.");
         }
-        ExitActionMode();
       } else if (item.action == ActionKind::DeleteClipboard) {
         DeleteClipboardEntry(*clipboard);
       }
@@ -23766,9 +23793,9 @@ class FeatherCastApp : public feathercast::accessibility::Model {
       CopyTextToClipboard(lastPhoneClipboardText_);
     };
     callbacks.sendPcClipboard = [this] {
-      if (const auto text = ReadClipboardText(); text && !Trim(*text).empty()) {
-        phoneService_.SendClipboard(WideToUtf8(*text));
-      }
+      const auto text = ReadClipboardText();
+      return text && !Trim(*text).empty() &&
+             phoneService_.SendClipboard(WideToUtf8(*text));
     };
     callbacks.requestPhotos = [this] { phoneService_.RequestPhotos(); };
     callbacks.requestPhoto = [this](const std::string& id) {

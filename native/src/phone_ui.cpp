@@ -1326,7 +1326,7 @@ struct PhoneWindow::Impl : public accessibility::Model {
     y += 26.0f;
     if (notifications.empty()) {
       EmptyMessage(L"No notifications yet",
-                   L"Allow “Notifications to PC” in the phone app. New messages "
+                   L"Turn on “Notifications” in the phone app. New messages "
                    L"from WhatsApp, SMS, e-mail and other apps will appear here.",
                    left, right, y);
       y += 96.0f;
@@ -1349,7 +1349,7 @@ struct PhoneWindow::Impl : public accessibility::Model {
     if (clips.empty()) {
       EmptyMessage(L"Nothing copied on the phone yet",
                    L"Text you copy on the phone shows up here when the app is open, or "
-                   L"when you use “Send clipboard to PC”.",
+                   L"when you use “Send clipboard”.",
                    left, right, y);
       y += 96.0f;
     } else {
@@ -1478,8 +1478,8 @@ struct PhoneWindow::Impl : public accessibility::Model {
     y += 28.0f;
     if (notifications.empty()) {
       EmptyMessage(L"No notifications yet",
-                   L"On the phone, open FeatherCast Phone and turn on “Notifications "
-                   L"to PC”. Android will ask you to allow notification access.",
+                   L"On the phone, open FeatherCast Phone and turn on “Notifications”. "
+                   L"Android will ask you to allow notification access.",
                    left, right, y);
       return 120.0f;
     }
@@ -1521,7 +1521,7 @@ struct PhoneWindow::Impl : public accessibility::Model {
                    ? L"Android shares only the photos you selected for FeatherCast. Open the "
                      L"app on the phone to choose more, then click Refresh."
                    : L"Your phone returned no pictures. If you expected some, check that "
-                     L"“Photos to PC” is on in the phone app, then click Refresh.";
+                     L"“Photos” is on in the phone app, then click Refresh.";
       } else if (photosRequested && !slow) {
         title = L"Loading photos…";
         body = L"Asking your phone for its latest photos.";
@@ -1620,7 +1620,7 @@ struct PhoneWindow::Impl : public accessibility::Model {
     if (clips.empty()) {
       EmptyMessage(L"Nothing here yet",
                    L"Copy text on the phone and open FeatherCast Phone, or use the "
-                   L"“Send clipboard to PC” tile or share menu.",
+                   L"“Clipboard to PC” tile or the share menu.",
                    left, right, y);
       return y - start + 100.0f;
     }
@@ -2258,8 +2258,9 @@ struct PhoneWindow::Impl : public accessibility::Model {
         if (!connected) {
           ShowToast(L"Your phone is not connected");
         } else if (callbacks.sendPcClipboard) {
-          callbacks.sendPcClipboard();
-          ShowToast(L"Sent to your phone");
+          ShowToast(callbacks.sendPcClipboard()
+                        ? L"Sent to your phone"
+                        : L"The PC clipboard has no text to send");
         }
         break;
       case Action::ToggleClipboardSync:
