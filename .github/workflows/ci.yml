@@ -9,11 +9,12 @@ concurrency:
 
 on:
   push:
-    branches: ['**']
+    branches: [main]
     tags: ['v*']
   pull_request:
+  workflow_dispatch:
   schedule:
-    - cron: '17 2 * * *'
+    - cron: '17 2 * * 0'
 
 jobs:
   build:
@@ -93,13 +94,13 @@ jobs:
           Invoke-SelfTest 'build-native\Release\FeatherCastPluginHost.exe' 'Plugin host'
           Invoke-SelfTest 'build-native\Release\InputBroker.exe' 'Input broker'
 
-      - name: Install NSIS for PR and nightly package smoke
-        if: github.event_name == 'pull_request' || github.event_name == 'schedule'
+      - name: Install NSIS for package smoke tests
+        if: github.event_name != 'push'
         shell: pwsh
         run: choco install nsis --yes --no-progress --limit-output
 
-      - name: Smoke-test PR and nightly packages
-        if: github.event_name == 'pull_request' || github.event_name == 'schedule'
+      - name: Smoke-test packages
+        if: github.event_name != 'push'
         shell: pwsh
         run: scripts/package-smoke.ps1 -BuildDirectory build-native -Configuration Release
 
@@ -521,6 +522,8 @@ jobs:
             FeatherCast-Phone.apk.sha256
 
   phone-app:
+    # Only tag pushes may enter the signing and publishing path.
+    if: github.event_name != 'workflow_dispatch' || github.ref_type == 'branch'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
