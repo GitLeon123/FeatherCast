@@ -243,9 +243,11 @@ and then with pointer input.
 - Coverage includes query Undo/Redo bounds, empty-state actions, instance and
   verified-focus adapters, async file-index loading, offline-root merging,
   invalid settings/theme paths, and corrupt PNG rejection.
-- Pull requests and the nightly schedule build ZIP and NSIS packages, run both
-  packaged executables with `--self-test`, and verify Start menu and uninstall
-  artifacts.
+- Pull requests, Sunday builds (02:17 UTC), and manual CI runs on branches
+  build ZIP and NSIS packages, run both packaged executables with `--self-test`,
+  and verify Start menu and uninstall artifacts. For a standalone feature
+  branch without a PR, use **Actions → CI → Run workflow** and select the branch.
+  Pushes to `main` and release tags still trigger CI automatically.
 
 ## Search & Files automated baseline (2026-07-18)
 
